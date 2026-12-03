@@ -1,0 +1,9 @@
+__pycache__/
+*.tcx
+*.csv
+HUAWEI_*
+*.fit
+huawei_fit/
+huawei_tcx/
+huawei_steps/
+huawei_garmin_import/
