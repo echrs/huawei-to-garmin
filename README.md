@@ -8,7 +8,7 @@ Built with Claude Code. I set the requirements, made the design decisions and te
 
 ## Requirements
 
-Python 3.7 or newer. Nothing else to install. I tested it with Python 3.14 on Linux.
+Python 3.7 or newer. I tested it with Python 3.14 on Linux.
 
 ## Getting your Huawei export
 
@@ -104,7 +104,7 @@ Huawei has many sport codes and I have only seen a few in real data. If the scri
 warning: unknown Huawei sport subType 300 / sportType 300, labelled 'workout' (please report it)
 ```
 
-The mapping lives in `SPORT_TABLE` near the top of `huawei_to_garmin.py`.
+The mapping is in `SPORT_TABLE` near the top of `huawei_to_garmin.py`.
 
 ## License
 
