@@ -1,10 +1,21 @@
 import datetime as dt
+import json
 import os
 import subprocess
 import sys
 import unittest
 
-from tests.helpers import T0, CommandTest, crc16_arc, h2g, steps_entries, tcx_texts, utc_ms, workout_records
+from tests.helpers import (
+    T0,
+    WORKOUT_DIR,
+    CommandTest,
+    crc16_arc,
+    h2g,
+    steps_entries,
+    tcx_texts,
+    utc_ms,
+    workout_records,
+)
 
 RUN = "2023-12-30_1100_outdoor-running"
 TIMER_START, TIMER_STOP = 0, 4
@@ -142,6 +153,33 @@ class TrackTest(CommandTest):
         (tcx,) = self.convert(record, fmt="tcx").values()
         self.assertEqual(len(tcx_texts(tcx, "Track")), 2)
 
+    def test_gps_gap_longer_than_30_seconds_splits_the_track(self):
+        for times, tracks in ([0, 30, 60], 1), ([0, 30, 61], 2):
+            with self.subTest(times=times):
+                (tcx,) = self.convert(self.record(times), fmt="tcx").values()
+                self.assertEqual(len(tcx_texts(tcx, "Track")), tracks)
+
+    def test_pause_in_the_same_second_as_a_gps_point_counts_once(self):
+        record = self.record([0, 5, 10, 15], [10])
+        self.assertEqual(self.sample_times_and_timer_events(record),
+                         ([0, 5, 10, 15], [(0, TIMER_START), (10, TIMER_STOP),
+                                           (10, TIMER_START), (200, TIMER_STOP)]))
+        (tcx,) = self.convert(record, fmt="tcx").values()
+        self.assertEqual(len(tcx_texts(tcx, "Track")), 2)
+
+    def test_every_mix_of_samples_in_one_workout_stays_readable(self):
+        heart_rate, zero_heart_rate = "tp=h-r;k=%(ms)d;v=120;", "tp=h-r;k=%(ms)d;v=0;"
+        altitude, position = "tp=alti;k=%(ms)d;v=100;", "tp=lbs;lat=45.0;lon=15.0;t=%(s)d;"
+        without_position = [[zero_heart_rate], [heart_rate], [altitude], [heart_rate, altitude]]
+        with_position = [[position] + samples for samples in without_position]
+        seconds = without_position + with_position + without_position
+        detail = "\n".join(sample % {"ms": T0 + 1000 * n, "s": T0 // 1000 + n}
+                           for n, samples in enumerate(seconds) for sample in samples)
+        (fit,) = self.convert(dict(self.record([]), detailData=detail)).values()
+        self.assertEqual(len(fit["record"]), 12)
+        self.assertEqual(len({frozenset(record) for record in fit["record"]}), 12)
+        self.assertEqual([len(fit[name]) for name in ("lap", "session", "activity")], [1, 1, 1])
+
     def test_missing_totals_come_from_the_track_without_its_gaps(self):
         record = dict(self.record([]), endTime=T0 + 100000, detailData=gps_detail(
             (0, 45.0), (10, 45.001), (70, 45.005), (80, 45.006)))
@@ -254,6 +292,45 @@ class SportTest(CommandTest):
         self.assertEqual({root[0][0].get("Sport") for root in tcx.values()}, {"Running", "Biking", "Other"})
 
 
+    def test_sports_get_their_numbers_from_the_fit_profile(self):
+        expected = {
+            1: (48, 0), 2: (16, 0), 3: (2, 0), 4: (1, 0), 5: (11, 0), 9: (5, 0), 101: (1, 1),
+            102: (5, 17), 103: (2, 6), 104: (5, 18), 105: (64, 97), 106: (64, 95), 107: (8, 0), 108: (7, 0),
+            109: (6, 0), 110: (75, 0), 111: (4, 15), 112: (4, 14), 113: (4, 16), 114: (10, 43), 115: (10, 44),
+            116: (10, 26), 117: (10, 20), 118: (1, 3), 141: (2, 5), 142: (11, 27), 143: (62, 0), 145: (10, 0),
+            148: (0, 0), 149: (47, 0), 150: (80, 0), 153: (83, 0), 163: (30, 0), 171: (79, 0), 172: (27, 0),
+            178: (1, 59), 182: (70, 0), 183: (49, 0), 185: (71, 0), 186: (72, 0), 190: (73, 0), 191: (64, 94),
+            194: (32, 0), 195: (38, 0), 196: (29, 0), 197: (42, 0), 198: (19, 0), 199: (41, 0), 200: (15, 0),
+            201: (78, 0), 202: (37, 0), 203: (33, 0), 204: (73, 91), 205: (58, 0), 208: (12, 0), 210: (31, 0),
+            213: (2, 29), 215: (34, 0), 217: (13, 0), 218: (14, 0), 220: (25, 0), 221: (1, 4), 223: (63, 77),
+            224: (74, 0), 228: (64, 84), 282: (17, 0), 287: (53, 56), 291: (53, 53),
+        }
+        records = [dict(self.record(sub_type, None), startTime=T0 + 60000 * n, endTime=T0 + 60000 * (n + 1))
+                   for n, sub_type in enumerate(expected)]
+        converted = self.convert(*records).values()
+        for sub_type, fit in zip(expected, converted):
+            with self.subTest(sub_type=sub_type):
+                session = fit["session"][0]
+                self.assertEqual((session["sport"], session["sub_sport"]), expected[sub_type])
+
+
+class SummaryTest(CommandTest):
+    def test_workouts_are_counted_per_sport_and_without_detail(self):
+        self.write_workouts(*workout_records(), workout_records()[0])
+        printed = self.run_command("summary")[1]
+        self.assertIn("Workouts: 4 (2023-12-30 .. 2024-01-01), 1 without usable detail data", printed)
+        self.assertRegex(printed, r"Outdoor running +2\n")
+        self.assertRegex(printed, r"Pool swimming +1\n")
+
+    def test_non_ascii_export_is_read_on_a_system_that_does_not_default_to_utf8(self):
+        record = dict(workout_records()[0], note="\u0160etnja")
+        self.write_export(WORKOUT_DIR, json.dumps([record], ensure_ascii=False))
+        ascii_system = dict(os.environ, LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+        done = subprocess.run([sys.executable, h2g.__file__, "summary", self.tmp],
+                              env=ascii_system, capture_output=True)
+        self.assertIn(b"Workouts: 1 ", done.stdout, done.stderr)
+
+
 class StepsTest(CommandTest):
     GOOD = {"steps": 100, "distance": 1000, "calorie": 1}
     ROW = '"2024-01-02","0","100","1.00","0","0","0","0","0","0"'
@@ -280,6 +357,11 @@ class StepsTest(CommandTest):
         self.assertNotIn("2024-01-01", "".join(sum(files.values(), [])))
         self.assertIn("wrote 4 days", printed)
         self.assertIn("left out 1 day(s) with 0 steps", printed)
+
+    def test_each_month_of_a_year_gets_its_own_file(self):
+        files, _, _ = self.steps(*[self.entry(day, self.GOOD) for day in (20240105, 20240131, 20240201)])
+        self.assertEqual({name: len(rows) for name, rows in files.items()},
+                         {"steps_2024-01-05_to_2024-01-31.csv": 2, "steps_2024-02-01_to_2024-02-01.csv": 1})
 
     def test_chunk_days_limits_the_days_per_file(self):
         for days, expected in [

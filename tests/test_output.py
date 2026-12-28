@@ -9,6 +9,10 @@ NOON = utc_ms(2024, 6, 1, 12)
 SPORT_RUNNING, SPORT_SWIMMING = 1, 5
 SUB_SPORT_GENERIC, SUB_SPORT_LAP_SWIMMING = 0, 17
 POOL_LENGTH_UNIT_METRIC = 0
+FILE_TYPE_ACTIVITY = 4
+MANUFACTURER_DEVELOPMENT = 255
+LAP_TRIGGER_SESSION_END = 7
+EVENT_ACTIVITY, EVENT_TYPE_STOP = 26, 1
 
 
 def run_record():
@@ -58,6 +62,14 @@ class FitOutputTest(CommandTest):
             self.assert_values(part, 1e-6, start_position_lat=45.0, start_position_long=15.0)
         self.assert_values(fit["session"][0], num_laps=1, min_heart_rate=99)
         self.assert_values(fit["lap"][0], 1e-6, end_position_lat=45.01, end_position_long=15.02)
+
+    def test_file_is_labelled_as_one_finished_activity(self):
+        (fit,) = self.convert(run_record()).values()
+        self.assert_values(fit["file_id"][0], type=FILE_TYPE_ACTIVITY, manufacturer=MANUFACTURER_DEVELOPMENT)
+        self.assert_values(fit["device_info"][0], software_version=1.0)
+        self.assert_values(fit["lap"][0], lap_trigger=LAP_TRIGGER_SESSION_END)
+        self.assertEqual(len(fit["activity"]), 1)
+        self.assert_values(fit["activity"][0], num_sessions=1, event=EVENT_ACTIVITY, event_type=EVENT_TYPE_STOP)
 
     def test_run_samples(self):
         (fit,) = self.convert(run_record()).values()
@@ -109,6 +121,8 @@ class TcxOutputTest(CommandTest):
                          [15.0, 15.002, 15.006, 15.012, 15.02])
         self.assertEqual(numbers("Trackpoint/AltitudeMeters"), [120.0, 121.4, 119.0, -3.2, 130.6])
         self.assertEqual(numbers("Trackpoint/HeartRateBpm/Value"), [101, 125, 140, 155, 162])
+        self.assertEqual(tcx_texts(root, "Activity/Notes"),
+                         ["Huawei Outdoor running (sportType 258, subType 4), steps 1234"])
         distances = numbers("Trackpoint/DistanceMeters")
         self.assertEqual(len(distances), 5)
         for actual, expected in zip(distances, [0, 100, 300, 600, 1000]):
@@ -203,6 +217,20 @@ class ProblemReportTest(CommandTest):
                 self.assertEqual(code, 1)
                 self.assertIn("error: cannot write the output: ", err)
                 self.assertIn(out, err)
+
+    def test_invalid_options_are_refused(self):
+        self.write_steps({"recordDay": 20240601, "sportDataUserData": [
+            {"sportBasicInfos": [{"steps": 10, "distance": 7}]}]})
+        for options, message in [
+                (("--chunk-days", "0"), "--chunk-days must be at least 1"),
+                (("--chunk-days", "-1"), "--chunk-days must be at least 1"),
+                (("--from", "2024-02-30"), "expected YYYY-MM-DD, got '2024-02-30'"),
+                (("--to", "1 June"), "expected YYYY-MM-DD, got '1 June'")]:
+            with self.subTest(options=options):
+                code, _, err = self.run_command("steps", *options)
+                self.assertEqual(code, 2)
+                self.assertIn(message, err)
+                self.assertFalse(os.path.exists(self.out))
 
     def test_malformed_records_are_counted_as_skipped(self):
         good = swim_record()

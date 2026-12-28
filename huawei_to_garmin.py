@@ -397,6 +397,9 @@ class ZipExport:
                     self.contents[info.filename] = self._read(zf, raw_file, info, password)
                 self.names_by_folder[folder] = sorted(info.filename for info in members)
 
+    def take_contents(self, name):
+        return self.contents.pop(name)
+
     @staticmethod
     def _read(zf, raw_file, info, password):
         name = info.filename
@@ -517,7 +520,7 @@ def load_json_files(src, folder):
     for f in files:
         try:
             if isinstance(src, ZipExport):
-                data = json.loads(src.contents.pop(f).decode("utf-8"))
+                data = json.loads(src.take_contents(f).decode("utf-8"))
             else:
                 with open(f, encoding="utf-8") as fh:
                     data = json.load(fh)
@@ -798,6 +801,9 @@ FIT_MAX_LOCAL_TYPES = 16
 FIT_MANUFACTURER_DEVELOPMENT = 255
 FIT_PRODUCT = 0
 FIT_PRODUCT_NAME = "huawei_to_garmin"
+FIT_SOFTWARE_VERSION_1_00 = 100
+FIT_ALTITUDE_OFFSET_M = 500
+FIT_ALTITUDE_STEPS_PER_M = 5
 
 FIT_FILE_ACTIVITY = 4
 FIT_DEVICE_INDEX_CREATOR = 0
@@ -929,6 +935,14 @@ def semicircles(deg):
     return deg * (2 ** 31 / 180.0) if deg is not None else None
 
 
+def centimetres(metres):
+    return metres * 100 if metres is not None else None
+
+
+def fit_altitude(metres):
+    return (metres + FIT_ALTITUDE_OFFSET_M) * FIT_ALTITUDE_STEPS_PER_M if metres is not None else None
+
+
 def swim_info(summ, sport):
     lengths = summ.get("mSwimSegments")
     if sport.fit_sub_sport != "lap_swimming" or not isinstance(lengths, list) or not lengths:
@@ -972,7 +986,7 @@ def build_fit(rec, summ, sport):
             product_name=FIT_PRODUCT_NAME)
     w.write("device_info", timestamp=start_time, device_index=FIT_DEVICE_INDEX_CREATOR,
             manufacturer=FIT_MANUFACTURER_DEVELOPMENT, product=FIT_PRODUCT,
-            serial_number=repeatable_serial, software_version=100, product_name=FIT_PRODUCT_NAME)
+            serial_number=repeatable_serial, software_version=FIT_SOFTWARE_VERSION_1_00, product_name=FIT_PRODUCT_NAME)
 
     def write_timer_event(ms, event_type):
         w.write("event", timestamp=fit_timestamp(ms), event=FIT_EVENT_TIMER, event_type=event_type,
@@ -987,16 +1001,15 @@ def build_fit(rec, summ, sport):
     for point in points:
         while timer_changes and timer_changes[0][0] <= point.time_ms:
             write_timer_event(*timer_changes.pop(0))
-        altitude = (point.alt + 500) * 5 if point.alt is not None else None
         w.write("record", timestamp=fit_timestamp(point.time_ms),
                 position_lat=semicircles(point.lat), position_long=semicircles(point.lon),
-                altitude=altitude, enhanced_altitude=altitude, heart_rate=point.hr,
-                distance=point.distance_m * 100 if point.distance_m is not None else None)
+                altitude=fit_altitude(point.alt), enhanced_altitude=fit_altitude(point.alt),
+                heart_rate=point.hr, distance=centimetres(point.distance_m))
     write_timer_event(end_ms, FIT_EVENT_TYPE_STOP_ALL)
 
     totals = dict(start_time=start_time, start_position_lat=start_lat, start_position_long=start_long,
                   total_elapsed_time=elapsed_ms, total_timer_time=timer_ms,
-                  total_distance=total_m * 100, total_calories=total_kcal(summ))
+                  total_distance=centimetres(total_m), total_calories=total_kcal(summ))
     sport_codes = dict(sport=FIT_SPORT[sport.fit_sport], sub_sport=FIT_SUB_SPORT[sport.fit_sub_sport])
     w.write("lap", message_index=0, timestamp=end_time, **totals,
             end_position_lat=end_lat, end_position_long=end_long,
@@ -1005,7 +1018,7 @@ def build_fit(rec, summ, sport):
     w.write("session", message_index=0, timestamp=end_time, **totals, **sport_codes,
             avg_heart_rate=avg_hr, max_heart_rate=max_hr, min_heart_rate=min_hr,
             first_lap_index=0, num_laps=1, trigger=FIT_SESSION_TRIGGER_ACTIVITY_END,
-            total_cycles=strokes, pool_length=pool_length_m * 100 if pool_length_m else None,
+            total_cycles=strokes, pool_length=centimetres(pool_length_m),
             pool_length_unit=FIT_DISPLAY_MEASURE_METRIC if pool_length_m else None,
             num_active_lengths=num_lengths)
     w.write("activity", timestamp=end_time, total_timer_time=timer_ms, num_sessions=1,

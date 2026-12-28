@@ -2,8 +2,6 @@
 
 import contextlib
 import datetime as dt
-import hashlib
-import hmac
 import io
 import json
 import os
@@ -13,7 +11,6 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -21,7 +18,6 @@ import huawei_to_garmin as h2g  # noqa: E402
 
 WORKOUT_DIR = "Motion path detail data & description"
 STEPS_DIR = "Sport per minute merged data & description"
-PASSWORD = "test pw ü"
 
 
 def utc_ms(*date_and_time):
@@ -73,7 +69,8 @@ def decode_fit(data):
     header_size = data[0]
     messages, defs, i = [], {}, header_size
     while i < len(data) - 2:
-        is_definition, local = data[i] & 0x40, data[i] & 0x0F
+        is_definition, reserved, local = data[i] & 0x40, data[i] & 0x10, data[i] & 0x0F
+        assert not reserved, "more than 16 local message types"
         i += 1
         if is_definition:
             mesg_num, count = struct.unpack("<HB", data[i + 2:i + 5])
@@ -109,6 +106,8 @@ def _scale(divisor, offset=0):
 
 _degrees = _scale(2 ** 31 / 180)
 FIT_FIELDS = {
+    0: ("file_id", {0: ("type", int), 1: ("manufacturer", int)}),
+    23: ("device_info", {5: ("software_version", _scale(100))}),
     20: ("record", {
         253: ("timestamp", _fit_time), 0: ("position_lat", _degrees),
         1: ("position_long", _degrees), 2: ("altitude", _scale(5, 500)),
@@ -122,7 +121,7 @@ FIT_FIELDS = {
         7: ("total_elapsed_time", _scale(1000)), 8: ("total_timer_time", _scale(1000)),
         9: ("total_distance", _scale(100)), 11: ("total_calories", int),
         15: ("avg_heart_rate", int), 16: ("max_heart_rate", int),
-        25: ("sport", int), 39: ("sub_sport", int)}),
+        24: ("lap_trigger", int), 25: ("sport", int), 39: ("sub_sport", int)}),
     18: ("session", {
         253: ("timestamp", _fit_time), 2: ("start_time", _fit_time),
         3: ("start_position_lat", _degrees), 4: ("start_position_long", _degrees),
@@ -134,6 +133,7 @@ FIT_FIELDS = {
         46: ("pool_length_unit", int), 47: ("num_active_lengths", int)}),
     34: ("activity", {
         253: ("timestamp", _fit_time), 0: ("total_timer_time", _scale(1000)),
+        1: ("num_sessions", int), 3: ("event", int), 4: ("event_type", int),
         5: ("local_timestamp", _fit_time)}),
 }
 
@@ -168,7 +168,7 @@ class CommandTest(unittest.TestCase):
 
     def write_export(self, folder, text):
         os.makedirs(os.path.join(self.tmp, folder), exist_ok=True)
-        with open(os.path.join(self.tmp, folder, "data.json"), "w") as fh:
+        with open(os.path.join(self.tmp, folder, "data.json"), "w", encoding="utf-8") as fh:
             fh.write(text)
 
     def write_workouts(self, *records):
@@ -184,7 +184,10 @@ class CommandTest(unittest.TestCase):
             argv += ["-o", out or self.out]
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = h2g.main(argv)
+            try:
+                code = h2g.main(argv)
+            except SystemExit as e:
+                code = e.code
         return code, stdout.getvalue(), stderr.getvalue()
 
     def convert(self, *records, fmt="fit"):
@@ -216,52 +219,13 @@ def export_files():
     ]
 
 
-def write_export_folder(root):
-    for name, data in export_files():
+def write_export_folder(root, files):
+    for name, data in files:
         path = os.path.join(root, *name.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as fh:
             fh.write(data)
     return root
-
-
-def winzip_aes_encrypt(plain, password, strength, salt):
-    keylen = {1: 16, 2: 24, 3: 32}[strength]
-    keys = hashlib.pbkdf2_hmac("sha1", password, salt, 1000, 2 * keylen + 2)
-    stream = h2g.aes_ctr_keystream(keys[:keylen], (len(plain) + 15) // 16)[:len(plain)]
-    enc = bytes(a ^ b for a, b in zip(plain, stream))
-    mac = hmac.new(keys[keylen:2 * keylen], enc, hashlib.sha1).digest()[:10]
-    return salt + keys[-2:] + enc + mac
-
-
-def write_aes_zip(path, files, password=PASSWORD, ae=2, strength=3, deflate=True,
-                  tamper_at=None, bad_crc=False):
-    encrypted, utf8_names = 0x1, 0x800
-    flags = encrypted | utf8_names
-    out, cd = bytearray(), bytearray()
-    for n, (name, data) in enumerate(files):
-        nb = name.encode("utf-8")
-        method = 8 if deflate else 0
-        comp = zlib.compress(data, 9)[2:-4] if deflate else data
-        salt = bytes((n * 7 + i) & 0xFF for i in range(4 * strength + 4))
-        payload = bytearray(winzip_aes_encrypt(comp, password.encode("utf-8"), strength, salt))
-        if tamper_at is not None and n == 0:
-            payload[tamper_at] ^= 1
-        extra = struct.pack("<HHH2sBH", 0x9901, 7, ae, b"AE", strength, method)
-        crc = zlib.crc32(data) ^ bad_crc if ae == 1 else 0
-        fields = (99, 0, 0x21, crc, len(payload), len(data), len(nb), len(extra))
-        offset = len(out)
-        out += struct.pack("<IHH", 0x04034B50, 51, flags) + struct.pack("<HHHIIIHH", *fields)
-        out += nb + extra + payload
-        cd += struct.pack("<IHHH", 0x02014B50, 0x033F, 51, flags)
-        cd += struct.pack("<HHHIIIHH", *fields) + struct.pack("<HHHII", 0, 0, 0, 0, offset)
-        cd += nb + extra
-    cd_offset = len(out)
-    out += cd + struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(files), len(files), len(cd),
-                            cd_offset, 0)
-    with open(path, "wb") as fh:
-        fh.write(out)
-    return path
 
 
 def read_tree(root):

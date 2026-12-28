@@ -2,22 +2,18 @@ import contextlib
 import io
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
 import zipfile
+import zlib
 from unittest import mock
 
-from tests.helpers import (
-    PASSWORD,
-    STEPS_DIR,
-    WORKOUT_DIR,
-    export_files,
-    h2g,
-    read_tree,
-    write_aes_zip,
-    write_export_folder,
-)
+from tests.helpers import STEPS_DIR, WORKOUT_DIR, export_files, h2g, read_tree, write_export_folder
+from tests.stored_zips import AES_PASSWORD, AES_ZIPS, EXPORT_FILES, ZIPCRYPTO_PASSWORD, ZIPCRYPTO_ZIP
+
+LOCAL_HEADER, CENTRAL_HEADER, ZIP64_LOCATOR = b"PK\x03\x04", b"PK\x01\x02", b"PK\x06\x07"
 
 
 def run(*argv):
@@ -27,20 +23,28 @@ def run(*argv):
     return code, err.getvalue()
 
 
-class AesTest(unittest.TestCase):
-    FIPS197_APPENDIX_C_PLAINTEXT = bytes.fromhex("00112233445566778899aabbccddeeff")
-    FIPS197_APPENDIX_C_CIPHERTEXTS = [
-        (16, "69c4e0d86a7b0430d8cdb78070b4c55a"),
-        (24, "dda97ca4864cdfe06eaf70a0ec0d7191"),
-        (32, "8ea2b7ca516745bfeafc49904b496089"),
-    ]
+def patch(data, header, offset, new):
+    start = data.index(header) + offset
+    return data[:start] + new + data[start + len(new):]
 
-    def test_keystream_matches_the_fips197_vectors(self):
-        plaintext_as_counter = int.from_bytes(self.FIPS197_APPENDIX_C_PLAINTEXT, "little")
-        for keylen, expected in self.FIPS197_APPENDIX_C_CIPHERTEXTS:
-            with self.subTest(bits=keylen * 8):
-                key = bytes(range(keylen))
-                self.assertEqual(h2g.aes_ctr_keystream(key, 1, plaintext_as_counter).hex(), expected)
+
+def as_ae1(ae2_zip, crc_error=0):
+    data = bytearray(ae2_zip.replace(b"\x02\x00AE", b"\x01\x00AE"))
+    local = central = 0
+    for _, content in EXPORT_FILES:
+        crc = struct.pack("<I", zlib.crc32(content) ^ crc_error)
+        local = data.index(LOCAL_HEADER, local) + 14
+        central = data.index(CENTRAL_HEADER, central) + 16
+        data[local:local + 4] = data[central:central + 4] = crc
+    return bytes(data)
+
+
+def unencrypted_zip(files):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        for name, data in files:
+            zf.writestr(name, data)
+    return buffer.getvalue()
 
 
 class ZipTest(unittest.TestCase):
@@ -48,109 +52,141 @@ class ZipTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         self.zip = os.path.join(self.tmp, "x.zip")
-        self.folder = write_export_folder(os.path.join(self.tmp, "export"))
 
-    def run_with_password(self, *argv, password=PASSWORD):
+    def write_zip(self, data):
+        with open(self.zip, "wb") as fh:
+            fh.write(data)
+
+    def run_with_password(self, *argv, password=AES_PASSWORD, encoding="utf-8"):
         pwfile = os.path.join(self.tmp, "pw.txt")
-        with open(pwfile, "w", encoding="utf-8") as fh:
+        with open(pwfile, "w", encoding=encoding) as fh:
             fh.write(password + "\n")
         return run(*argv, "--password-file", pwfile)
 
-    def output(self, src, fmt="fit", password=PASSWORD):
+    def output(self, src, fmt="fit", password=AES_PASSWORD):
         out = tempfile.mkdtemp(dir=self.tmp)
         code, err = self.run_with_password("all", src, "-o", out, "--format", fmt, password=password)
         self.assertEqual(code, 0, err)
         return read_tree(out)
 
-    def assert_error(self, message, password=PASSWORD):
+    def assert_error(self, message, password=AES_PASSWORD):
         code, err = self.run_with_password("summary", self.zip, password=password)
         self.assertEqual(code, 1)
         self.assertRegex(err, "^error: .*" + message)
         return err
 
-    def test_zip_and_folder_give_the_same_output(self):
+    def test_every_kind_of_zip_gives_the_same_output_as_the_folder(self):
+        folder = write_export_folder(os.path.join(self.tmp, "export"), EXPORT_FILES)
+        zips = {
+            "AES-128": (AES_ZIPS[128], AES_PASSWORD),
+            "AES-192, not compressed": (AES_ZIPS[192], AES_PASSWORD),
+            "AES-256": (AES_ZIPS[256], AES_PASSWORD),
+            "AES-256 with a CRC (AE-1)": (as_ae1(AES_ZIPS[256]), AES_PASSWORD),
+            "ZipCrypto, non-ASCII password": (ZIPCRYPTO_ZIP, ZIPCRYPTO_PASSWORD),
+            "not encrypted": (unencrypted_zip(EXPORT_FILES), ""),
+        }
         for fmt in ("fit", "tcx"):
-            expected = self.output(self.folder, fmt)
-            self.assertEqual(len([name for name in expected if name.endswith(".csv")]), 2)
+            expected = self.output(folder, fmt)
+            self.assertEqual(sorted(os.path.splitext(name)[1] for name in expected), [".csv", "." + fmt])
             with self.subTest(fmt=fmt, src="export one level down"):
                 self.assertEqual(self.output(self.tmp, fmt), expected)
-            for ae, strength, deflate in [(1, 1, True), (2, 3, True), (2, 2, False)]:
-                with self.subTest(fmt=fmt, ae=ae, strength=strength, deflate=deflate):
-                    write_aes_zip(self.zip, export_files(), ae=ae, strength=strength, deflate=deflate)
-                    self.assertEqual(self.output(self.zip, fmt), expected)
+            for kind, (data, password) in zips.items():
+                with self.subTest(fmt=fmt, zip=kind):
+                    self.write_zip(data)
+                    self.assertEqual(self.output(self.zip, fmt, password), expected)
 
     @unittest.skipUnless(os.path.exists("/usr/bin/7z"), "needs /usr/bin/7z")
-    def test_7z_made_zip(self):
-        subprocess.run(["/usr/bin/7z", "a", "-tzip", "-mem=AES256", "-pseven zip", self.zip,
-                        WORKOUT_DIR, STEPS_DIR], cwd=self.folder, check=True,
-                       stdout=subprocess.DEVNULL)
-        self.assertEqual(self.output(self.zip, password="seven zip"), self.output(self.folder))
+    def test_larger_7zip_zip_gives_the_same_output_as_the_folder(self):
+        folder = write_export_folder(os.path.join(self.tmp, "export"), export_files())
+        subprocess.run(["/usr/bin/7z", "a", "-tzip", "-mem=AES256", "-mx=0", "-pseven zip", self.zip,
+                        WORKOUT_DIR, STEPS_DIR], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual(self.output(self.zip, password="seven zip"), self.output(folder))
 
     def test_password_from_the_environment(self):
-        write_aes_zip(self.zip, export_files())
+        self.write_zip(AES_ZIPS[256])
         fail_if_prompted = mock.patch("getpass.getpass", side_effect=EOFError)
         fail_if_prompted.start()
         self.addCleanup(fail_if_prompted.stop)
-        with mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD=PASSWORD):
+        with mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD=AES_PASSWORD):
             self.assertEqual(run("summary", self.zip)[0], 0)
         with mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD="other"):
             code, err = run("summary", self.zip)
         self.assertEqual(code, 1)
         self.assertIn("wrong password", err)
 
+    def test_password_file_may_start_with_a_byte_order_mark(self):
+        self.write_zip(AES_ZIPS[256])
+        self.assertEqual(self.run_with_password("summary", self.zip, encoding="utf-8-sig"), (0, ""))
+
+    def test_missing_password_is_reported(self):
+        self.write_zip(AES_ZIPS[256])
+        with self.subTest("empty password file"):
+            self.assert_error("no password given", password="")
+        for answer in ({"return_value": ""}, {"side_effect": EOFError}, {"side_effect": KeyboardInterrupt}):
+            with self.subTest(prompt=answer), mock.patch("getpass.getpass", **answer), \
+                    mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD=""):
+                self.assertEqual(run("summary", self.zip), (1, "error: no password given\n"))
+
     def test_wrong_password(self):
-        write_aes_zip(self.zip, export_files())
+        self.write_zip(AES_ZIPS[256])
         err = self.assert_error("wrong password", password="not the password")
         self.assertNotIn("not the password", err)
 
     def test_tampered_zip_is_refused(self):
-        write_aes_zip(self.zip, export_files(), tamper_at=40)
+        data = bytearray(AES_ZIPS[256])
+        second_member = data.index(LOCAL_HEADER, 1)
+        data[second_member - 20] ^= 1
+        self.write_zip(data)
         self.assert_error("integrity check")
 
     def test_wrong_crc_is_refused(self):
-        write_aes_zip(self.zip, export_files(), ae=1, bad_crc=True)
+        self.write_zip(as_ae1(AES_ZIPS[256], crc_error=1))
         self.assert_error("failed its CRC check")
 
     def test_unsupported_method_is_not_a_password_error(self):
-        with zipfile.ZipFile(self.zip, "w") as zf:
-            zf.writestr(WORKOUT_DIR + "/a.json", "[]")
         wavpack_method = (97).to_bytes(2, "little")
-        with open(self.zip, "r+b") as fh:
-            data = bytearray(fh.read())
-            data[8:10] = wavpack_method
-            central_header = data.index(b"PK\x01\x02")
-            data[central_header + 10:central_header + 12] = wavpack_method
-            fh.seek(0)
-            fh.write(data)
+        data = patch(unencrypted_zip(EXPORT_FILES), LOCAL_HEADER, 8, wavpack_method)
+        self.write_zip(patch(data, CENTRAL_HEADER, 10, wavpack_method))
         self.assertNotIn("password", self.assert_error("unsupported compression method"))
 
     def test_truncated_zip_is_refused(self):
-        write_aes_zip(self.zip, export_files())
-        with open(self.zip, "r+b") as fh:
-            fh.truncate(os.path.getsize(self.zip) // 2)
+        self.write_zip(AES_ZIPS[256][:len(AES_ZIPS[256]) // 2])
         self.assert_error("damaged or incomplete zip")
 
     def test_zip_with_a_damaged_version_field_is_refused(self):
-        write_aes_zip(self.zip, export_files())
-        with open(self.zip, "r+b") as fh:
-            central_header = fh.read().index(b"PK\x01\x02")
-            fh.seek(central_header + 6)
-            fh.write(b"\xff")
+        self.write_zip(patch(AES_ZIPS[256], CENTRAL_HEADER, 6, b"\xff"))
         self.assert_error("damaged or incomplete zip")
 
     def test_zip64_with_a_damaged_disk_count_is_refused(self):
-        with mock.patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1), zipfile.ZipFile(self.zip, "w") as zf:
-            for name, data in export_files():
-                zf.writestr(name, data)
-        with open(self.zip, "r+b") as fh:
-            zip64_locator = fh.read().index(b"PK\x06\x07")
-            fh.seek(zip64_locator + 16)
-            fh.write(b"\x02")
+        with mock.patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1):
+            zip64 = unencrypted_zip(EXPORT_FILES)
+        self.write_zip(patch(zip64, ZIP64_LOCATOR, 16, b"\x02"))
         self.assert_error("damaged or incomplete zip")
 
+    def test_member_that_claims_to_be_huge_is_refused(self):
+        over_512_mb = (512 * 1024 * 1024 + 1).to_bytes(4, "little")
+        self.write_zip(patch(AES_ZIPS[256], CENTRAL_HEADER, 24, over_512_mb))
+        self.assert_error("a.json in the zip is too large")
+
     def test_duplicate_member_is_reported(self):
-        write_aes_zip(self.zip, export_files() + export_files()[:1])
-        self.assert_error("motion path detail data0.json more than once")
+        data = unencrypted_zip([(WORKOUT_DIR + "/a.json", b"[]"), (WORKOUT_DIR + "/b.json", b"[]")])
+        self.write_zip(data.replace(b"b.json", b"a.json"))
+        self.assert_error("a.json more than once")
+
+    def test_input_that_is_not_a_health_export_is_explained(self):
+        self.assert_error("input not found: .*x.zip")
+        self.write_zip(b"not a zip")
+        self.assert_error("damaged or incomplete zip")
+        self.write_zip(unencrypted_zip([("HUAWEI_ID/account.json", b"[]")]))
+        self.assert_error("use the HUAWEI_HEALTH_... one")
+        empty_folder = os.path.join(self.tmp, "empty")
+        os.mkdir(empty_folder)
+        code, err = run("summary", empty_folder)
+        self.assertEqual(code, 1)
+        self.assertIn("use the HUAWEI_HEALTH_... one", err)
+        code, err = run("summary", os.path.abspath(__file__))
+        self.assertEqual(code, 1)
+        self.assertIn("is neither a folder nor a zip file", err)
 
 
 if __name__ == "__main__":
