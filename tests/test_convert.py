@@ -273,7 +273,7 @@ class SportTest(CommandTest):
                 self.assertEqual(self.run_command("workouts")[2], "")
 
     def test_unknown_code_is_reported_once_per_process(self):
-        self.write_workouts(self.record(9998, 9997), self.record(9998, 9997))
+        self.write_workouts(self.record(9998, 9997), dict(self.record(9998, 9997), endTime=T0 + 120000))
         new_process = subprocess.run([sys.executable, h2g.__file__, "workouts", self.tmp, "-o", self.out],
                                      capture_output=True, text=True)
         self.assertEqual(new_process.returncode, 0)

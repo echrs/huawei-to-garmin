@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 
-from tests.helpers import WORKOUT_DIR, CommandTest, tcx_texts, utc_ms
+from tests.helpers import WORKOUT_DIR, CommandTest, tcx_texts, utc_ms, write_export_folder
 
 NOON = utc_ms(2024, 6, 1, 12)
 SPORT_RUNNING, SPORT_SWIMMING = 1, 5
@@ -148,6 +148,50 @@ class WorkoutDatesTest(CommandTest):
         self.assertEqual(sorted(os.listdir(self.out)), ["2024-06-02_1200_pool-swimming.fit",
                                                         "2024-06-03_1200_pool-swimming.fit"])
         self.assertIn("wrote 2 FIT files", printed)
+
+
+class RepeatedWorkoutTest(CommandTest):
+    def assert_files_and_repeats(self, names, repeats):
+        for fmt in ("fit", "tcx"):
+            with self.subTest(fmt=fmt):
+                code, printed, err = self.run_command("workouts", "--format", fmt)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(sorted(os.listdir(self.out)), [name + "." + fmt for name in names])
+                self.assertIn("wrote %d %s files" % (len(names), fmt.upper()), printed)
+                self.assertIn(", skipped 0\n", printed)
+                if repeats:
+                    self.assertIn("left out %d repeated workout(s)" % repeats, printed)
+                else:
+                    self.assertEqual(printed.count("\n"), 1)
+
+    def test_exact_copies_are_left_out_and_reported(self):
+        self.write_workouts(run_record(), run_record(), run_record())
+        self.assert_files_and_repeats(["2024-06-01_1200_outdoor-running"], repeats=2)
+
+    def test_copies_in_different_files_of_the_export_are_left_out(self):
+        contents = json.dumps([run_record()]).encode("utf-8")
+        write_export_folder(self.tmp, [(WORKOUT_DIR + "/data0.json", contents),
+                                       (WORKOUT_DIR + "/data1.json", contents)])
+        self.assert_files_and_repeats(["2024-06-01_1200_outdoor-running"], repeats=1)
+
+    def test_workouts_with_any_difference_are_both_kept(self):
+        run = run_record()
+        summary = json.loads(run["summaryData"])
+        run["summaryData"] = summary
+        differences = {
+            "start in the same minute": dict(startTime=NOON + 5000),
+            "end": dict(endTime=NOON + 101000),
+            "one heart rate sample": dict(detailData=run["detailData"].replace("v=125", "v=126")),
+            "milliseconds lost in the output": dict(startTime=NOON + 1),
+            "field the converter ignores": dict(note="second"),
+            "invalid total the converter drops": dict(summaryData=dict(summary, totalSteps="unknown")),
+        }
+        del summary["totalSteps"]
+        for case, difference in differences.items():
+            with self.subTest(case=case):
+                self.write_workouts(run, dict(run, **difference))
+                self.assert_files_and_repeats(["2024-06-01_1200_outdoor-running",
+                                               "2024-06-01_1200_outdoor-running_2"], repeats=0)
 
 
 class StepsOutputTest(CommandTest):

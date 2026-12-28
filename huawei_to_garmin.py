@@ -635,6 +635,10 @@ def total_kcal(summ):
     return round(summ.get("totalCalories", 0) / 1000)
 
 
+def record_digest(rec):
+    return hashlib.sha256(json.dumps(rec, sort_keys=True).encode("ascii")).digest()
+
+
 def iter_workouts(src, counts):
     for f, records in load_json_files(src, WORKOUT_DIR):
         for i, rec in enumerate(records):
@@ -643,6 +647,7 @@ def iter_workouts(src, counts):
                 summ = json.loads(summ) if isinstance(summ, str) else summ
                 if not isinstance(summ, dict):
                     raise TypeError("summaryData is %s, not an object" % type(summ).__name__)
+                digest_before_cleanup = record_digest(rec)
                 start_ms, end_ms = int(as_number(rec["startTime"])), int(as_number(rec["endTime"]))
                 rec["startTime"], rec["endTime"] = start_ms, end_ms
                 start = local_start(rec)
@@ -665,7 +670,7 @@ def iter_workouts(src, counts):
                         summ[k] = as_number(summ[k])
                     except (TypeError, ValueError):
                         del summ[k]
-            yield rec, summ, start
+            yield rec, summ, start, digest_before_cleanup
 
 
 # ---------------------------------------------------------- track building
@@ -1097,11 +1102,15 @@ def cmd_workouts(args, outdir=None):
     out = outdir or args.output or "huawei_%s" % fmt
     build = build_fit if fmt == "fit" else build_tcx
     os.makedirs(out, exist_ok=True)
-    counts, used_names = collections.Counter(), set()
-    for rec, summ, start in iter_workouts(args.input, counts):
+    counts, used_names, seen_digests = collections.Counter(), set(), set()
+    for rec, summ, start, digest in iter_workouts(args.input, counts):
         day = start.strftime("%Y-%m-%d")
         if (args.date_from and day < args.date_from) or (args.date_to and day > args.date_to):
             continue
+        if digest in seen_digests:
+            counts["repeated"] += 1
+            continue
+        seen_digests.add(digest)
         sport = find_sport(rec, summ)
         try:
             data = build(rec, summ, sport)
@@ -1124,6 +1133,9 @@ def cmd_workouts(args, outdir=None):
                 fh.write(data)
     print("workouts: wrote %d %s files to %s, skipped %d"
           % (len(used_names), fmt.upper(), out, counts["skipped"]))
+    if counts["repeated"]:
+        print("          left out %d repeated workout(s) (exact copies of another workout in the export)"
+              % counts["repeated"])
 
 
 def cmd_steps(args, outdir=None):
@@ -1160,7 +1172,7 @@ def cmd_summary(args):
     workouts_by_sport = collections.Counter()
     no_detail = 0
     dates = []
-    for rec, summ, start in iter_workouts(args.input, collections.Counter()):
+    for rec, summ, start, _ in iter_workouts(args.input, collections.Counter()):
         dates.append(start.strftime("%Y-%m-%d"))
         workouts_by_sport[find_sport(rec, summ).name] += 1
         samples_by_ms, _ = parse_detail(rec.get("detailData"))

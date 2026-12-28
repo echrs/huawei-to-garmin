@@ -46,6 +46,8 @@ Run `python3 huawei_to_garmin.py all -h` for the rest.
 
 ## 3. Import into Garmin Connect
 
+Before you import, check the `summary` totals against the Huawei Health app.
+
 Open https://connect.garmin.com/modern/import-data.
 
 **Workouts.** Drop in the `.fit` files from `garmin_import/workouts_fit`, a few dozen at a time. Workouts that Huawei saved without heart rate or GPS samples arrive with totals only.
