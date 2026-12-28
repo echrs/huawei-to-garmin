@@ -1,0 +1,27 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04  # the newest image with Python 3.7
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.7", "3.11", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: test -x /usr/bin/7z  # without it the 7-Zip test is skipped
+      - run: python -m unittest
+
+  lint:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run ruff==0.17.8 check
