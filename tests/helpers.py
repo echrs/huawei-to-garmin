@@ -1,8 +1,4 @@
-"""Test helpers: a synthetic Huawei export, a runner for the command, readers for
-its output files and a small WinZip AES zip writer.
-
-All data here is made up. Nothing comes from a real export.
-"""
+"""All data here is made up. Nothing comes from a real export."""
 
 import contextlib
 import datetime as dt
@@ -26,7 +22,13 @@ import huawei_to_garmin as h2g  # noqa: E402
 WORKOUT_DIR = "Motion path detail data & description"
 STEPS_DIR = "Sport per minute merged data & description"
 PASSWORD = "test pw ü"
-T0 = 1703930400000  # 2023-12-30T10:00:00Z
+
+
+def utc_ms(*date_and_time):
+    return int(dt.datetime(*date_and_time, tzinfo=dt.timezone.utc).timestamp()) * 1000
+
+
+T0 = utc_ms(2023, 12, 30, 10)
 
 
 def _gps_detail(start_ms, seconds, pause_at=None):
@@ -44,37 +46,36 @@ def _gps_detail(start_ms, seconds, pause_at=None):
 
 
 def workout_records():
-    """Three workouts: a run with GPS, heart rate and a pause; a pool swim
-    without detail data; one with an unknown sport code."""
-    run = dict(startTime=T0, endTime=T0 + 600000, timeZone="+0100", subType=4,
-               detailData=_gps_detail(T0, 600, pause_at=300),
-               summaryData=json.dumps(dict(sportType=258, totalTime=590000, totalDistance=1500,
-                                           totalCalories=90000, avgHeartRate=135,
-                                           maxHeartRate=150, totalSteps=1600)))
+    run_with_pause = dict(startTime=T0, endTime=T0 + 600000, timeZone="+0100", subType=4,
+                          detailData=_gps_detail(T0, 600, pause_at=300),
+                          summaryData=json.dumps(dict(
+                              sportType=258, totalTime=590000, totalDistance=1500, totalCalories=90000,
+                              avgHeartRate=135, maxHeartRate=150, totalSteps=1600)))
     swim_start = T0 + 86400000
-    swim = dict(startTime=swim_start, endTime=swim_start + 900000, timeZone="+01:00",
-                subType=102, detailData="DETAIL_NULL",
-                summaryData=json.dumps(dict(sportType=262, totalTime=900000, totalDistance=500,
-                                            totalCalories=120000,
-                                            mSwimSegments=[{"mDistance": 25, "mPullTimes": 18}] * 20)))
-    odd_start = T0 + 2 * 86400000
-    odd = dict(startTime=str(odd_start), endTime=odd_start + 1200000, timeZone="-0500",
-               subType=9998, detailData=_gps_detail(odd_start, 300),
-               summaryData=json.dumps(dict(sportType=9997, totalTime=1200000)))
-    return [run, swim, odd]
+    swim_without_detail = dict(startTime=swim_start, endTime=swim_start + 900000, timeZone="+01:00",
+                               subType=102, detailData="DETAIL_NULL",
+                               summaryData=json.dumps(dict(
+                                   sportType=262, totalTime=900000, totalDistance=500, totalCalories=120000,
+                                   mSwimSegments=[{"mDistance": 25, "mPullTimes": 18}] * 20)))
+    unknown_start = T0 + 2 * 86400000
+    unknown_sport = dict(startTime=str(unknown_start), endTime=unknown_start + 1200000, timeZone="-0500",
+                         subType=9998, detailData=_gps_detail(unknown_start, 300),
+                         summaryData=json.dumps(dict(sportType=9997, totalTime=1200000)))
+    return [run_with_pause, swim_without_detail, unknown_sport]
 
 
-# A small FIT reader for the tests. Types, message and field numbers and scales
-# are written down from the FIT profile, not taken from the converter.
-FIT_TYPES = {0x00: "B", 0x02: "B", 0x84: "H", 0x85: "i", 0x86: "I", 0x8C: "I"}  # 0x07: string
+# Copied from the FIT profile, not from the converter, so that its mistakes show up here.
+FIT_NUMBER_TYPES = {0x00: "B", 0x02: "B", 0x84: "H", 0x85: "i", 0x86: "I", 0x8C: "I"}
+FIT_STRING_TYPE = 0x07
 
 
 def decode_fit(data):
-    """[(message number, {field number: raw value})] of a little-endian FIT file."""
-    messages, defs, i = [], {}, data[0]  # the first byte is the header size
+    header_size = data[0]
+    messages, defs, i = [], {}, header_size
     while i < len(data) - 2:
-        local, i = data[i] & 0x0F, i + 1
-        if data[i - 1] & 0x40:  # definition message
+        is_definition, local = data[i] & 0x40, data[i] & 0x0F
+        i += 1
+        if is_definition:
             mesg_num, count = struct.unpack("<HB", data[i + 2:i + 5])
             i += 5
             defs[local] = mesg_num, [tuple(data[i + 3 * n:i + 3 * n + 3]) for n in range(count)]
@@ -84,13 +85,12 @@ def decode_fit(data):
         values = {}
         for num, size, code in fields:
             raw, i = data[i:i + size], i + size
-            values[num] = raw if code == 0x07 else struct.unpack("<" + FIT_TYPES[code], raw)[0]
+            values[num] = raw if code == FIT_STRING_TYPE else struct.unpack("<" + FIT_NUMBER_TYPES[code], raw)[0]
         messages.append((mesg_num, values))
     return messages
 
 
-def crc16(data):
-    """CRC-16/ARC, the checksum FIT uses."""
+def crc16_arc(data):
     crc = 0
     for byte in data:
         crc ^= byte
@@ -139,15 +139,12 @@ FIT_FIELDS = {
 
 
 def read_fit(path):
-    """{message name: [{field name: value}]} of a FIT file, in metres, seconds,
-    degrees, beats per minute and kcal, with times as "YYYY-MM-DD HH:MM:SS".
-    Checks the header and both checksums first."""
     with open(path, "rb") as fh:
         data = fh.read()
     size, protocol, _, data_size, magic, header_crc = struct.unpack("<BBHI4sH", data[:14])
     assert (size, protocol, data_size, magic) == (14, 0x20, len(data) - 16, b".FIT"), "bad header"
-    assert header_crc == crc16(data[:12]), "bad header checksum"
-    assert data[-2:] == struct.pack("<H", crc16(data[:-2])), "bad file checksum"
+    assert header_crc == crc16_arc(data[:12]), "bad header checksum"
+    assert data[-2:] == struct.pack("<H", crc16_arc(data[:-2])), "bad file checksum"
     messages = decode_fit(data)
     out = {}
     for mesg_num, values in messages:
@@ -159,14 +156,11 @@ def read_fit(path):
 
 
 def tcx_texts(root, path):
-    """The texts of all elements at a path such as "Lap/Calories"."""
     ns = "{http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2}"
     return [e.text for e in root.findall(".//" + "/".join(ns + part for part in path.split("/")))]
 
 
 class CommandTest(unittest.TestCase):
-    """Runs the command on an export folder made by the test."""
-
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
@@ -184,7 +178,6 @@ class CommandTest(unittest.TestCase):
         self.write_export(STEPS_DIR, json.dumps(entries))
 
     def run_command(self, command, *options, out=None):
-        """Run into an empty output folder; return (exit code, stdout, stderr)."""
         shutil.rmtree(self.out, ignore_errors=True)
         argv = [command, self.tmp] + list(options)
         if command != "summary":
@@ -195,8 +188,6 @@ class CommandTest(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def convert(self, *records, fmt="fit"):
-        """{file name: contents} of the converted workouts: read_fit's dict or
-        the root element of the TCX file."""
         self.write_workouts(*records)
         self.assertEqual(self.run_command("workouts", "--format", fmt)[0], 0)
         return self.read_output(fmt)
@@ -207,7 +198,6 @@ class CommandTest(unittest.TestCase):
 
 
 def steps_entries():
-    """2023-12-30 to 2024-01-03; 2024-01-01 has 0 steps."""
     days = [(20231230, 5000), (20231231, 7000), (20240101, 0), (20240102, 3000),
             (20240103, 4000)]
     out = []
@@ -218,7 +208,6 @@ def steps_entries():
 
 
 def export_files():
-    """[(zip member name, bytes)] of a synthetic export."""
     return [
         (WORKOUT_DIR + "/motion path detail data0.json",
          json.dumps(workout_records()).encode("utf-8")),
@@ -247,9 +236,8 @@ def winzip_aes_encrypt(plain, password, strength, salt):
 
 def write_aes_zip(path, files, password=PASSWORD, ae=2, strength=3, deflate=True,
                   tamper_at=None, bad_crc=False):
-    """Write files ([(name, bytes)]) as a WinZip AES zip (AE-1 or AE-2).
-    tamper_at flips one byte of the first member's encrypted data; bad_crc
-    stores a wrong CRC (AE-1 only)."""
+    encrypted, utf8_names = 0x1, 0x800
+    flags = encrypted | utf8_names
     out, cd = bytearray(), bytearray()
     for n, (name, data) in enumerate(files):
         nb = name.encode("utf-8")
@@ -261,7 +249,6 @@ def write_aes_zip(path, files, password=PASSWORD, ae=2, strength=3, deflate=True
             payload[tamper_at] ^= 1
         extra = struct.pack("<HHH2sBH", 0x9901, 7, ae, b"AE", strength, method)
         crc = zlib.crc32(data) ^ bad_crc if ae == 1 else 0
-        flags = 0x801  # encrypted, UTF-8 names
         fields = (99, 0, 0x21, crc, len(payload), len(data), len(nb), len(extra))
         offset = len(out)
         out += struct.pack("<IHH", 0x04034B50, 51, flags) + struct.pack("<HHHIIIHH", *fields)
@@ -278,7 +265,6 @@ def write_aes_zip(path, files, password=PASSWORD, ae=2, strength=3, deflate=True
 
 
 def read_tree(root):
-    """{relative path: bytes} for every file under root."""
     tree = {}
     for d, _, names in os.walk(root):
         for n in names:

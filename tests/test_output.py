@@ -1,21 +1,18 @@
-"""Runs the command on small made-up exports and checks what it writes, in real
-units. The expected values are written out by hand next to the input."""
-
 import csv
 import json
 import os
 import unittest
 
-from tests.helpers import WORKOUT_DIR, CommandTest, tcx_texts
+from tests.helpers import WORKOUT_DIR, CommandTest, tcx_texts, utc_ms
 
-NOON = 1717243200000  # 2024-06-01 12:00:00 UTC
+NOON = utc_ms(2024, 6, 1, 12)
+SPORT_RUNNING, SPORT_SWIMMING = 1, 5
+SUB_SPORT_GENERIC, SUB_SPORT_LAP_SWIMMING = 0, 17
+POOL_LENGTH_UNIT_METRIC = 0
 
 
 def run_record():
-    """100 s of running, 95 s of it moving. The GPS track is about 1.9 km long,
-    but the watch counted 1000 m."""
     detail = ""
-    # The points lie on a line, at 0, 10, 30, 60 and 100 % of its length.
     for s, lat, lon, alt, hr in [(0, 45.000, 15.000, 120.0, 101), (20, 45.001, 15.002, 121.4, 125),
                                  (40, 45.003, 15.006, 119.0, 140), (60, 45.006, 15.012, -3.2, 155),
                                  (80, 45.010, 15.020, 130.6, 162)]:
@@ -29,7 +26,6 @@ def run_record():
 
 
 def swim_record():
-    """Four 25 m lengths in 3 minutes, with 11 strokes each."""
     summary = dict(sportType=262, totalTime=170000, totalDistance=100, totalCalories=30000,
                    avgHeartRate=118, maxHeartRate=131,
                    mSwimSegments=[{"mDistance": 25, "mPullTimes": 11}] * 4)
@@ -55,7 +51,7 @@ class FitOutputTest(CommandTest):
         fit = self.convert(run_record())["2024-06-01_1200_outdoor-running.fit"]
         self.assertEqual((len(fit["session"]), len(fit["lap"])), (1, 1))
         for part in (fit["session"][0], fit["lap"][0]):
-            self.assert_values(part, sport=1, sub_sport=0,  # running, generic
+            self.assert_values(part, sport=SPORT_RUNNING, sub_sport=SUB_SPORT_GENERIC,
                                start_time="2024-06-01 12:00:00", timestamp="2024-06-01 12:01:40",
                                total_elapsed_time=100, total_timer_time=95, total_distance=1000,
                                total_calories=87, avg_heart_rate=137, max_heart_rate=163)
@@ -80,11 +76,11 @@ class FitOutputTest(CommandTest):
         fit = self.convert(swim_record())["2024-06-01_1200_pool-swimming.fit"]
         self.assertEqual((len(fit["session"]), len(fit["lap"])), (1, 1))
         for part in (fit["session"][0], fit["lap"][0]):
-            self.assert_values(part, sport=5, sub_sport=17,  # swimming, lap swimming
+            self.assert_values(part, sport=SPORT_SWIMMING, sub_sport=SUB_SPORT_LAP_SWIMMING,
                                start_time="2024-06-01 12:00:00", timestamp="2024-06-01 12:03:00",
                                total_elapsed_time=180, total_timer_time=170, total_distance=100,
                                total_calories=30, avg_heart_rate=118, max_heart_rate=131)
-        self.assert_values(fit["session"][0], pool_length=25, pool_length_unit=0,  # metric
+        self.assert_values(fit["session"][0], pool_length=25, pool_length_unit=POOL_LENGTH_UNIT_METRIC,
                            num_active_lengths=4, num_laps=1, total_cycles=44)
         self.assertEqual([(r["timestamp"], r["distance"]) for r in fit["record"]],
                          [("2024-06-01 12:00:00", 0), ("2024-06-01 12:03:00", 100)])
@@ -120,10 +116,9 @@ class TcxOutputTest(CommandTest):
 
 
 class WorkoutDatesTest(CommandTest):
-    def test_time_zone(self):
-        # 02:30 UTC on 1 June is still 31 May, 21:30, at UTC-5.
-        self.write_workouts(dict(swim_record(), startTime=1717209000000, endTime=1717209180000,
-                                 timeZone="-0500"))
+    def test_dates_use_the_time_zone_of_the_workout(self):
+        self.write_workouts(dict(swim_record(), startTime=utc_ms(2024, 6, 1, 2, 30),
+                                 endTime=utc_ms(2024, 6, 1, 2, 33), timeZone="-0500"))
         self.run_command("workouts", "--from", "2024-05-31", "--to", "2024-05-31")
         ((name, fit),) = self.read_output().items()
         self.assertEqual(name, "2024-05-31_2130_pool-swimming.fit")
@@ -149,13 +144,11 @@ class StepsOutputTest(CommandTest):
                 {"sportBasicInfos": [{"steps": steps, "distance": metres} for steps, metres in group]}
                 for group in groups]}
 
-        # The parts of 3 June add up to 12,345 steps and 8046.72 m, which is 5 miles.
         self.write_steps(day(20240601, [(1000, 1609.344)]), day(20240602, [(2000, 3218.688)]),
                          day(20240603, [(10000, 7000), (2000, 1000)], [(300, 40)]),
                          day(20240603, [(45, 6.72)]), day(20240604, [(4000, 2500)]))
 
     def rows(self, *options):
-        """([(date, steps, distance)], stdout)"""
         code, printed, _ = self.run_command("steps", *options)
         self.assertEqual(code, 0)
         (name,) = os.listdir(self.out)
@@ -177,7 +170,7 @@ class StepsOutputTest(CommandTest):
                                 ("2024-06-03", "12,345", "5.00"), ("2024-06-04", "4,000", "1.55")])
         self.assertIn("Length Units=Miles", printed)
 
-    def test_date_options(self):
+    def test_from_and_to_are_inclusive_and_exclude_from_is_not(self):
         for options, expected in [
                 (("--from", "2024-06-02"), ["2024-06-02", "2024-06-03", "2024-06-04"]),
                 (("--to", "2024-06-03"), ["2024-06-01", "2024-06-02", "2024-06-03"]),

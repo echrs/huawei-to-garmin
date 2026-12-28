@@ -1,77 +1,19 @@
 #!/usr/bin/env python3
 """Convert a Huawei Health data export into files Garmin Connect can import.
 
-No third-party packages are needed: plain Python 3.7 or newer.
+Needs only Python 3.7 or newer. Takes the password-protected
+HUAWEI_HEALTH_<timestamp>.zip from Huawei, or the folder it was extracted to:
 
-INPUT
-    The Huawei Health export: the password-protected HUAWEI_HEALTH_<timestamp>.zip
-    as downloaded from Huawei, or a folder it was extracted to. Huawei's data
-    download comes as several zips; use the HUAWEI_HEALTH_ one. Two
-    sub-folders are read:
-      "Motion path detail data & description/*.json"      workouts
-      "Sport per minute merged data & description/*.json"  daily steps
+    python3 huawei_to_garmin.py summary HUAWEI_HEALTH_<timestamp>.zip
+    python3 huawei_to_garmin.py all     HUAWEI_HEALTH_<timestamp>.zip -o garmin_import
 
-    For a zip, the script asks for the password Huawei gave you (it is not
-    shown, stored or written anywhere). For scripts, put it in a file and
-    pass --password-file FILE, or set the HUAWEI_ZIP_PASSWORD environment
-    variable. Only the two sub-folders are decrypted, in memory; nothing
-    decrypted is written to disk except the output files. Huawei encrypts
-    the zip with WinZip AES, which this script decrypts itself, so 7-Zip is
-    not needed.
-
-COMMANDS
-    summary    Print workout counts per type, date ranges and the average
-               daily steps per month. Writes nothing.
-    workouts   Write one .fit file per workout (GPS track, heart rate,
-               altitude, totals, activity type) into a folder; with
-               --format tcx, one .tcx file instead.
-    steps      Write daily steps and distance as Fitbit-format CSV files.
-    all        Run workouts and steps together.
-
-EXAMPLES
-    python3 huawei_to_garmin.py summary  HUAWEI_HEALTH_<timestamp>.zip
-    python3 huawei_to_garmin.py workouts HUAWEI_HEALTH_<timestamp> -o fit_out
-    python3 huawei_to_garmin.py workouts HUAWEI_HEALTH_<timestamp> -o tcx_out --format tcx
-    python3 huawei_to_garmin.py steps    HUAWEI_HEALTH_<timestamp> -o steps_out \\
-            --to 2024-06-30 --exclude-from 2024-06-01 --units km
-    python3 huawei_to_garmin.py all      HUAWEI_HEALTH_<timestamp>.zip -o garmin_import
-
-IMPORTING INTO GARMIN CONNECT
-    Use the Import Data page in the Garmin Connect website
-    (https://connect.garmin.com/modern/import-data).
-
-    Workouts: drop in the .fit files, a few dozen at a time. FIT files carry
-    the activity type, so walks, pool swims, pilates, strength workouts etc.
-    arrive with the right type (see SPORT_TABLE for the mapping). Workouts
-    that Huawei saved without detail data (no heart rate or GPS samples)
-    become summary-only activities with just the totals.
-
-    With --format tcx: TCX only knows the sports Running, Biking and Other, so
-    running and cycling arrive as such and everything else (walks, swims,
-    pilates, strength) arrives as "Other". The Notes field and the file name
-    say what each workout was; change the activity type in Garmin Connect
-    afterwards. Workouts without detail data are skipped.
-
-    Pick one format. Garmin does not recognise a FIT file and a TCX file of
-    the same workout as the same activity, so importing the FIT files after
-    the TCX files (or the other way round) creates duplicates.
-
-    Steps: drop in the .csv files. Garmin recognises them as Fitbit data and
-    shows an "Import Fitbit Data" dialog. Choose:
-        Length Units  = the --units you used (Kilometers for km, Miles for mi)
-        Date Format   = 2026-12-31
-        Number Format = 1,234.56
-    If you already wear a Garmin watch, pass --exclude-from with the first day
-    the watch recorded, so imported days do not overlap with watch days.
-
-    Days with 0 steps are left out: Garmin's importer never finishes a file
-    that contains one. The default is one CSV file per calendar month. If an
-    upload still stays at "Your upload is still processing", upload the same
-    days again in smaller files (--chunk-days 7).
+Run it with -h for all commands and options. How to get the export and import
+the results: https://github.com/echrs/huawei-to-garmin#readme
 """
 
 import argparse
 import collections
+import dataclasses
 import datetime as dt
 import getpass
 import glob
@@ -85,32 +27,33 @@ import struct
 import sys
 import zipfile
 import zlib
+from typing import NamedTuple, Optional
 
 # ---------------------------------------------------- constants and tables
 
+README_URL = "https://github.com/echrs/huawei-to-garmin#readme"
 WORKOUT_DIR = "Motion path detail data & description"
 STEPS_DIR = "Sport per minute merged data & description"
 
-# Huawei sport types:
-#   (record subType, summaryData.sportType, name, TCX Sport, FIT sport, FIT sub_sport)
-# Taken from the field description spreadsheet in Huawei's own export. Its
-# column headers are swapped: the column it calls "sportType" holds the record's
-# subType and the column it calls "subType" holds summaryData.sportType (checked
-# against real workouts). Outdoor walking (5/257) is missing from the
-# spreadsheet and was added from real data. The spreadsheet's 9999/9999
-# "Unknown type" is left out on purpose so such workouts get the generic
-# "Workout" label and a warning.
-# TCX only allows Running, Biking and Other. Running: outdoor/indoor/trail/track
-# running and marathon. Biking: outdoor/indoor cycling, spinning and BMX.
-# Everything else (walking, hiking, orienteering, triathlon, ...) is Other.
-# FIT sport/sub_sport are names from the "sport" and "sub_sport" types of
-# Garmin's FIT profile (FIT SDK 21.223, Profile.xlsx; see FIT_SPORT and
-# FIT_SUB_SPORT below). The pairing is a judgement call aimed at Garmin
-# Connect's activity types, e.g. treadmill = running/treadmill, elliptical/
-# stepper/rowing machine = fitness_equipment/..., yoga/pilates/strength =
-# training/...; "generic" where no FIT sport fits.
-# Triathlon is generic: a FIT multisport file needs one session per leg.
-SPORT_TABLE = [
+
+class Sport(NamedTuple):
+    sub_type: Optional[int]
+    sport_type: Optional[int]
+    name: str
+    tcx_sport: str
+    fit_sport: str
+    fit_sub_sport: str
+
+    @property
+    def slug(self):
+        dashed = "".join(c if c.isalnum() else "-" for c in self.name.lower())
+        return "-".join(part for part in dashed.split("-") if part)
+
+
+# From the spreadsheet in Huawei's own export, whose column headers are swapped:
+# its "sportType" column holds the subType codes and its "subType" column the sportType codes.
+# Triathlon is generic because a FIT multisport file needs one session per leg.
+SPORT_TABLE = [Sport(*row) for row in [
     (1, 261, "Climbing stairs", "Other", "floor_climbing", "generic"),
     (2, 260, "Mountain climbing", "Other", "mountaineering", "generic"),
     (3, 259, "Outdoor cycling", "Biking", "cycling", "generic"),
@@ -237,11 +180,11 @@ SPORT_TABLE = [
     (289, 289, "Breath-hold test", "Other", "generic", "generic"),
     (291, 291, "Scuba diving", "Other", "diving", "single_gas_diving"),
     (512, 512, "Triathlon", "Other", "generic", "generic"),
-]
-SPORTS = {row[0]: row[2:] for row in SPORT_TABLE}
-SPORTS_BY_SPORTTYPE = {row[1]: row[2:] for row in SPORT_TABLE}
+]]
+SPORT_BY_SUB_TYPE = {sport.sub_type: sport for sport in SPORT_TABLE}
+SPORT_BY_SPORT_TYPE = {sport.sport_type: sport for sport in SPORT_TABLE}
+UNKNOWN_SPORT = Sport(None, None, "Workout", "Other", "generic", "generic")
 
-# FIT enum values used above, from the FIT profile's "sport" / "sub_sport" types.
 FIT_SPORT = {
     "generic": 0, "running": 1, "cycling": 2, "fitness_equipment": 4, "swimming": 5,
     "basketball": 6, "soccer": 7, "tennis": 8, "training": 10, "walking": 11,
@@ -263,10 +206,10 @@ FIT_SUB_SPORT = {
     "obstacle": 59, "esport": 77, "pickleball": 84, "ice": 91, "squash": 94,
     "badminton": 95, "table_tennis": 97,
 }
-# When two consecutive GPS fixes are further apart than this, the track is
-# split there (a new TCX <Track>; distance is not counted across the gap).
-# Only Huawei pause markers stop the FIT timer; plain GPS gaps do not.
+
 GPS_GAP_MS = 30000
+EARTH_RADIUS_M = 6371000
+METRES_PER_MILE = 1609.344
 
 FITBIT_HEADER = [
     "Activities",
@@ -281,23 +224,20 @@ def log(msg):
 
 
 # --------------------------------------------------------- reading the zip
-#
-# Huawei's export is a password-protected zip using WinZip AES encryption
-# (compression method 99), which Python's zipfile cannot decrypt. The
-# members the converter needs are decrypted here into memory, so no
-# decrypted health data is written to disk. WinZip AES (AE-1/AE-2) is
-# described at https://www.winzip.com/en/support/aes-encryption/ : PBKDF2-
-# HMAC-SHA1 key derivation, AES in CTR mode with a little-endian counter
-# starting at 1, and HMAC-SHA1 over the encrypted data. Legacy ZipCrypto and
-# unencrypted zips are left to the standard zipfile module.
-#
-# AES is written out by hand because Python's standard library has no AES and
-# this tool has no dependencies. It only decrypts the user's own local file;
-# do not reuse it for anything else. It is slow, about 1 MB/s.
 
+# WinZip AES: https://www.winzip.com/en/support/aes-encryption/
+# This hand-written AES is only meant for the user's own local file; do not reuse it.
 PASSWORD_ENV = "HUAWEI_ZIP_PASSWORD"
-# Largest zip member read into memory. Huawei's export files are a few MB.
 MAX_MEMBER_SIZE = 512 * 1024 * 1024
+ZIP_FLAG_ENCRYPTED = 1
+ZIP_LOCAL_HEADER_SIZE = 30
+WINZIP_AES_METHOD = 99
+WINZIP_AES_EXTRA_ID = 0x9901
+WINZIP_AE1, WINZIP_AE2 = 1, 2
+WINZIP_AES_KEY_LENGTHS = {1: 16, 2: 24, 3: 32}
+WINZIP_PBKDF2_ITERATIONS = 1000
+WINZIP_VERIFIER_LENGTH = 2
+WINZIP_AUTH_CODE_LENGTH = 10
 DAMAGED_ZIP = "damaged or incomplete zip (download it again)"
 NOT_HUAWEI_HINT = ("it does not look like a Huawei Health export (no %r or %r folder). Huawei "
                    "sends its data download as several zips (HUAWEI_HEALTH_..., HUAWEI_ID_..., "
@@ -306,39 +246,39 @@ NOT_HUAWEI_HINT = ("it does not look like a Huawei Health export (no %r or %r fo
 
 
 class ExportError(Exception):
-    """A problem with the input that ends the run with a message."""
+    pass
 
 
 def _aes_tables():
-    sbox, p, q = [0] * 256, 1, 1
+    """The FIPS-197 S-box, and the round tables that merge it with MixColumns."""
+    sbox, element, inverse = [0] * 256, 1, 1
     sbox[0] = 0x63
-    while True:  # walk GF(2^8) with generator 3; q = p^-1 (FIPS-197 S-box)
-        p ^= ((p << 1) ^ (0x1B if p & 0x80 else 0)) & 0xFF
-        q ^= q << 1
-        q ^= q << 2
-        q ^= q << 4
-        q &= 0xFF
-        if q & 0x80:
-            q ^= 0x09
-        x = q ^ (q << 1) ^ (q << 2) ^ (q << 3) ^ (q << 4)
-        sbox[p] = (x ^ (x >> 8) ^ 0x63) & 0xFF
-        if p == 1:
+    while True:
+        element ^= ((element << 1) ^ (0x1B if element & 0x80 else 0)) & 0xFF
+        inverse ^= inverse << 1
+        inverse ^= inverse << 2
+        inverse ^= inverse << 4
+        inverse &= 0xFF
+        if inverse & 0x80:
+            inverse ^= 0x09
+        x = inverse ^ (inverse << 1) ^ (inverse << 2) ^ (inverse << 3) ^ (inverse << 4)
+        sbox[element] = (x ^ (x >> 8) ^ 0x63) & 0xFF
+        if element == 1:
             break
-    te = [[0] * 256 for _ in range(4)]
+    round_tables = [[0] * 256 for _ in range(4)]
     for i, v in enumerate(sbox):
         v2 = ((v << 1) ^ (0x1B if v & 0x80 else 0)) & 0xFF
         w = (v2 << 24) | (v << 16) | (v << 8) | (v2 ^ v)
-        for t in te:
-            t[i] = w
+        for table in round_tables:
+            table[i] = w
             w = (w >> 8) | ((w & 0xFF) << 24)
-    return sbox, te
+    return sbox, round_tables
 
 
-AES_SBOX, AES_TE = _aes_tables()
+AES_SBOX, AES_ROUND_TABLES = _aes_tables()
 
 
 def aes_expand_key(key):
-    """AES key schedule (FIPS-197) as a list of 32-bit words."""
     nk = len(key) // 4
     w = [int.from_bytes(key[4 * i:4 * i + 4], "big") for i in range(nk)]
     rcon, sb = 1, AES_SBOX
@@ -355,19 +295,17 @@ def aes_expand_key(key):
     return w
 
 
-def aes_ctr_keystream(key, nblocks, first=1):
-    """WinZip AES-CTR keystream: AES encryptions of the counter first,
-    first+1, ... as 16-byte little-endian blocks, nblocks blocks."""
+def aes_ctr_keystream(key, block_count, first_counter=1):
     rk = aes_expand_key(key)
     rounds = len(rk) // 4 - 1
-    t0, t1, t2, t3 = AES_TE
+    t0, t1, t2, t3 = AES_ROUND_TABLES
     sb = AES_SBOX
     k0, k1, k2, k3 = rk[:4]
     mid = [tuple(rk[4 * r:4 * r + 4]) for r in range(1, rounds)]
     f0, f1, f2, f3 = rk[-4:]
     out = []
     append = out.append
-    for n in range(first, first + nblocks):
+    for n in range(first_counter, first_counter + block_count):
         c = int.from_bytes(n.to_bytes(16, "little"), "big")
         s0, s1, s2, s3 = (c >> 96) ^ k0, ((c >> 64) & 0xFFFFFFFF) ^ k1, \
             ((c >> 32) & 0xFFFFFFFF) ^ k2, (c & 0xFFFFFFFF) ^ k3
@@ -388,143 +326,143 @@ def aes_ctr_keystream(key, nblocks, first=1):
     return b"".join(x.to_bytes(16, "big") for x in out)
 
 
-def winzip_aes_decrypt(raw, password, strength, name):
-    """Decrypt one WinZip AES member's data (salt, verifier, data, auth code).
-    Raises ExportError for a wrong password or failed authentication."""
-    keylen = {1: 16, 2: 24, 3: 32}[strength]
-    salt_len = keylen // 2
-    if len(raw) < salt_len + 12:  # salt, 2-byte verifier, 10-byte auth code
+def xor_bytes(a, b):
+    return (int.from_bytes(a, "little") ^ int.from_bytes(b, "little")).to_bytes(len(a), "little")
+
+
+def winzip_aes_decrypt(payload, password, strength, name):
+    key_len = WINZIP_AES_KEY_LENGTHS[strength]
+    salt_len = key_len // 2
+    data_start = salt_len + WINZIP_VERIFIER_LENGTH
+    if len(payload) < data_start + WINZIP_AUTH_CODE_LENGTH:
         raise ExportError("%s in the zip is truncated" % name)
-    salt, verifier = raw[:salt_len], raw[salt_len:salt_len + 2]
-    data, auth = raw[salt_len + 2:-10], raw[-10:]
-    keys = hashlib.pbkdf2_hmac("sha1", password, salt, 1000, 2 * keylen + 2)
-    if keys[-2:] != verifier:
+    salt, verifier = payload[:salt_len], payload[salt_len:data_start]
+    data, auth_code = payload[data_start:-WINZIP_AUTH_CODE_LENGTH], payload[-WINZIP_AUTH_CODE_LENGTH:]
+    derived = hashlib.pbkdf2_hmac("sha1", password, salt, WINZIP_PBKDF2_ITERATIONS,
+                                  2 * key_len + WINZIP_VERIFIER_LENGTH)
+    aes_key, mac_key = derived[:key_len], derived[key_len:2 * key_len]
+    if derived[2 * key_len:] != verifier:
         raise ExportError("wrong password for the zip")
-    mac = hmac.new(keys[keylen:2 * keylen], data, hashlib.sha1).digest()[:10]
-    if not hmac.compare_digest(mac, auth):
+    mac = hmac.new(mac_key, data, hashlib.sha1).digest()[:WINZIP_AUTH_CODE_LENGTH]
+    if not hmac.compare_digest(mac, auth_code):
         raise ExportError("%s in the zip failed its integrity check: the zip is damaged "
                           "(or, very rarely, the password is wrong)" % name)
-    stream = aes_ctr_keystream(keys[:keylen], (len(data) + 15) // 16)[:len(data)]
-    return (int.from_bytes(data, "little") ^ int.from_bytes(stream, "little")).to_bytes(
-        len(data), "little")
+    return xor_bytes(data, aes_ctr_keystream(aes_key, (len(data) + 15) // 16)[:len(data)])
 
 
-def _aes_extra(info):
-    """(vendor version, vendor id, AES strength, real compression method) from
-    the 0x9901 extra field, or None."""
-    ex, i = info.extra, 0
-    while i + 4 <= len(ex):
-        hid, size = struct.unpack("<HH", ex[i:i + 4])
-        if hid == 0x9901 and size >= 7 and i + 11 <= len(ex):
-            return struct.unpack("<H2sBH", ex[i + 4:i + 11])
+class AesExtra(NamedTuple):
+    version: int
+    vendor: bytes
+    strength: int
+    compress_type: int
+
+
+def find_aes_extra(info):
+    extra, i = info.extra, 0
+    while i + 4 <= len(extra):
+        header_id, size = struct.unpack("<HH", extra[i:i + 4])
+        if header_id == WINZIP_AES_EXTRA_ID and size >= 7 and i + 11 <= len(extra):
+            return AesExtra(*struct.unpack("<H2sBH", extra[i + 4:i + 11]))
         i += 4 + size
     return None
 
 
 class ZipExport:
-    """The parts of a Huawei Health export zip the converter reads, decrypted
-    into memory. files: {sub folder: [member name, ...]}, data: {member name: bytes}."""
-
     def __init__(self, path, get_password):
-        self.path, self.files, self.data = path, {}, {}
+        self.path, self.names_by_folder, self.contents = path, {}, {}
         try:
             zf = zipfile.ZipFile(path)
-        except (zipfile.BadZipFile, EOFError, ValueError) as e:
+        except (zipfile.BadZipFile, NotImplementedError, EOFError, ValueError) as e:
             raise ExportError("%s: %s (%s)" % (path, DAMAGED_ZIP, e)) from e
         except OSError as e:
             raise ExportError("cannot read %s: %s" % (path, e)) from e
-        with zf, open(path, "rb") as raw:
+        with zf, open(path, "rb") as raw_file:
+            members_by_folder = {}
             for info in zf.infolist():
-                folder, _, base = info.filename.rpartition("/")
-                sub = folder.rpartition("/")[2]
-                if (sub in (WORKOUT_DIR, STEPS_DIR) and base.endswith(".json")
+                parent, _, base = info.filename.rpartition("/")
+                folder = parent.rpartition("/")[2]
+                if (folder in (WORKOUT_DIR, STEPS_DIR) and base.endswith(".json")
                         and not base.startswith(".") and not info.is_dir()):
-                    self.files.setdefault(sub, []).append(info)
-            if not self.files:
+                    members_by_folder.setdefault(folder, []).append(info)
+            if not members_by_folder:
                 raise ExportError("%s: %s" % (path, NOT_HUAWEI_HINT))
             password = None
-            for sub, infos in self.files.items():
-                for info in infos:
-                    if info.flag_bits & 1 and password is None:
+            for folder, members in members_by_folder.items():
+                for info in members:
+                    if info.flag_bits & ZIP_FLAG_ENCRYPTED and password is None:
                         password = get_password()
-                    if info.filename in self.data:
+                    if info.filename in self.contents:
                         raise ExportError("%s: the zip contains %s more than once"
                                           % (path, info.filename))
-                    self.data[info.filename] = self._read(zf, raw, info, password)
-                self.files[sub] = sorted(i.filename for i in infos)
+                    self.contents[info.filename] = self._read(zf, raw_file, info, password)
+                self.names_by_folder[folder] = sorted(info.filename for info in members)
 
     @staticmethod
-    def _read(zf, raw, info, password):
-        """Return one member's uncompressed bytes. Every failure becomes an
-        ExportError; no message includes the password."""
+    def _read(zf, raw_file, info, password):
         name = info.filename
-        encrypted = bool(info.flag_bits & 1)
+        encrypted = bool(info.flag_bits & ZIP_FLAG_ENCRYPTED)
         if info.file_size > MAX_MEMBER_SIZE:
             raise ExportError("%s in the zip is too large (%d bytes, the limit is %d)"
                               % (name, info.file_size, MAX_MEMBER_SIZE))
         try:
-            if info.compress_type != 99:  # stored/deflated/..., maybe ZipCrypto
+            if info.compress_type == WINZIP_AES_METHOD:
+                data = ZipExport._read_aes(raw_file, info, password)
+            else:
                 with zf.open(info, pwd=password if encrypted else None) as fh:
                     data = fh.read(info.file_size + 1)
-            else:
-                data = ZipExport._read_aes(raw, info, password)
             if len(data) != info.file_size:
                 raise ExportError("%s in the zip is damaged: it unpacks to %d bytes, not %d"
                                   % (name, len(data), info.file_size))
             return data
         except ExportError:
             raise
-        except NotImplementedError as e:  # a RuntimeError subclass, so caught first
+        except NotImplementedError as e:
             raise ExportError("%s: unsupported compression method (%s)" % (name, e)) from e
-        except RuntimeError as e:  # zipfile: "Bad password for file"
+        except RuntimeError as e:
             if encrypted:
                 raise ExportError("wrong password for the zip (%s)" % e) from e
             raise ExportError("cannot read %s from the zip: %s" % (name, e)) from e
         except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as e:
             raise ExportError("cannot read %s from the zip: %s; %s%s"
                               % (name, e, DAMAGED_ZIP, ", or wrong password" if encrypted else "")) from e
-        except Exception as e:  # e.g. lzma/bz2/zstd errors on corrupt data
+        except Exception as e:
             raise ExportError("cannot read %s from the zip: %s" % (name, e)) from e
 
     @staticmethod
-    def _read_aes(raw, info, password):
-        """Decrypt and unpack a WinZip AES member (compression method 99)."""
+    def _read_aes(raw_file, info, password):
         name = info.filename
-        aes = _aes_extra(info)
-        if (not info.flag_bits & 1 or aes is None or aes[1] != b"AE"
-                or aes[0] not in (1, 2) or aes[2] not in (1, 2, 3)):
+        aes = find_aes_extra(info)
+        if (not info.flag_bits & ZIP_FLAG_ENCRYPTED or aes is None or aes.vendor != b"AE"
+                or aes.version not in (WINZIP_AE1, WINZIP_AE2)
+                or aes.strength not in WINZIP_AES_KEY_LENGTHS):
             raise ExportError("%s: unsupported encryption" % name)
-        version, _vendor, strength, method = aes
-        raw.seek(info.header_offset)
-        head = raw.read(30)
-        if len(head) != 30 or head[:4] != b"PK\x03\x04":
+        raw_file.seek(info.header_offset)
+        header = raw_file.read(ZIP_LOCAL_HEADER_SIZE)
+        if len(header) != ZIP_LOCAL_HEADER_SIZE or header[:4] != b"PK\x03\x04":
             raise ExportError("%s: bad local header in the zip (%s)" % (name, DAMAGED_ZIP))
-        n, m = struct.unpack("<HH", head[26:30])
-        raw.seek(info.header_offset + 30 + n + m)
-        payload = raw.read(info.compress_size)
+        name_len, extra_len = struct.unpack("<HH", header[26:30])
+        raw_file.seek(info.header_offset + ZIP_LOCAL_HEADER_SIZE + name_len + extra_len)
+        payload = raw_file.read(info.compress_size)
         if len(payload) != info.compress_size:
             raise ExportError("%s in the zip is truncated (%s)" % (name, DAMAGED_ZIP))
-        data = winzip_aes_decrypt(payload, password, strength, name)
-        if method == 8:
-            # Inflate at most one byte more than the declared size, so a bad
-            # or hostile member cannot fill the memory.
-            d = zlib.decompressobj(-15)
-            out = d.decompress(data, info.file_size + 1)
-            if len(out) != info.file_size or not d.eof:
+        data = winzip_aes_decrypt(payload, password, aes.strength, name)
+        if aes.compress_type == zipfile.ZIP_DEFLATED:
+            inflater = zlib.decompressobj(-15)
+            max_inflated_size = info.file_size + 1
+            inflated = inflater.decompress(data, max_inflated_size)
+            if len(inflated) != info.file_size or not inflater.eof:
                 raise ExportError("%s in the zip is damaged: it does not unpack to the "
                                   "%d bytes the zip lists" % (name, info.file_size))
-            data = out
-        elif method != 0:
-            raise ExportError("%s: unsupported compression method %d" % (name, method))
-        # AE-1 keeps the CRC; AE-2 sets it to 0 and relies on the HMAC.
-        if version == 1 and zlib.crc32(data) != info.CRC:
+            data = inflated
+        elif aes.compress_type != zipfile.ZIP_STORED:
+            raise ExportError("%s: unsupported compression method %d" % (name, aes.compress_type))
+        has_crc = aes.version == WINZIP_AE1
+        if has_crc and zlib.crc32(data) != info.CRC:
             raise ExportError("%s in the zip failed its CRC check" % name)
         return data
 
 
 def password_getter(password_file):
-    """Return a function that gets the zip password: from --password-file,
-    the HUAWEI_ZIP_PASSWORD environment variable, or a prompt."""
     def get():
         if password_file:
             try:
@@ -546,10 +484,6 @@ def password_getter(password_file):
 
 
 def open_export(path, password_file=None):
-    """Return what the readers take as src: the folder itself or a ZipExport.
-
-    A folder may hold the Huawei sub-folders directly or one level down (the
-    folder a zip was extracted into), like the zip, where any depth works."""
     if os.path.isdir(path):
         top = glob.escape(path)
         if not any(glob.glob(os.path.join(top, d)) + glob.glob(os.path.join(top, "*", d))
@@ -558,7 +492,11 @@ def open_export(path, password_file=None):
         return path
     if not os.path.isfile(path):
         raise ExportError("input not found: %s" % path)
-    if not zipfile.is_zipfile(path):
+    try:
+        is_zip = zipfile.is_zipfile(path)
+    except zipfile.BadZipFile as e:
+        raise ExportError("%s: %s (%s)" % (path, DAMAGED_ZIP, e)) from e
+    if not is_zip:
         if path.lower().endswith(".zip"):
             raise ExportError("%s: %s" % (path, DAMAGED_ZIP))
         raise ExportError("%s is neither a folder nor a zip file" % path)
@@ -567,51 +505,42 @@ def open_export(path, password_file=None):
 
 # -------------------------------------------------- parsing and validation
 
-def load_json_files(src, sub):
-    """Yield (file name, list of records) for every .json file in sub, where
-    src is an export folder or a ZipExport."""
+def load_json_files(src, folder):
     if isinstance(src, ZipExport):
-        path, files = "%s: %s" % (src.path, sub), src.files.get(sub, [])
+        path, files = "%s: %s" % (src.path, folder), src.names_by_folder.get(folder, [])
     else:
-        path = os.path.join(src, sub)
-        files = sorted(glob.glob(os.path.join(glob.escape(src), sub, "*.json"))
-                       + glob.glob(os.path.join(glob.escape(src), "*", sub, "*.json")))
+        path = os.path.join(src, folder)
+        files = sorted(glob.glob(os.path.join(glob.escape(src), folder, "*.json"))
+                       + glob.glob(os.path.join(glob.escape(src), "*", folder, "*.json")))
     if not files:
         log("warning: no .json files in %r" % path)
     for f in files:
         try:
             if isinstance(src, ZipExport):
-                # Reading is one-shot: each member's decrypted bytes are freed once
-                # parsed, so a ZipExport folder cannot be read a second time.
-                data = json.loads(src.data.pop(f).decode("utf-8"))
+                data = json.loads(src.contents.pop(f).decode("utf-8"))
             else:
                 with open(f, encoding="utf-8") as fh:
                     data = json.load(fh)
         except (OSError, ValueError, RecursionError) as e:
             log("skipping unreadable file %s: %s" % (f, e))
             continue
-        yield f, (data if isinstance(data, list) else [data])
+        records = data if isinstance(data, list) else [data]
+        yield f, records
 
 
 def as_int(v):
-    """int(v), or None if v is not a number (sport codes may arrive as strings)."""
     try:
         return int(v)
     except (TypeError, ValueError, OverflowError):
         return None
 
 
-# summaryData fields used as numbers; Huawei may store them as strings.
 SUMMARY_NUMBERS = ("avgHeartRate", "maxHeartRate", "minHeartRate", "totalDistance",
                    "totalCalories", "totalTime", "totalSteps")
-# Larger than any real value in an export, epoch milliseconds included.
-MAX_NUMBER = 10 ** 15
+MAX_PLAUSIBLE_NUMBER = 10 ** 15
 
 
 def as_number(v):
-    """v as an int or float; numeric strings are converted. Raises ValueError
-    or TypeError for anything else (including booleans, NaN, infinity and
-    numbers beyond MAX_NUMBER)."""
     if isinstance(v, bool):
         raise TypeError("expected a number, got %r" % v)
     if isinstance(v, str):
@@ -623,7 +552,7 @@ def as_number(v):
         raise TypeError("expected a number, got %s" % type(v).__name__)
     if isinstance(v, float) and not math.isfinite(v):
         raise ValueError("expected a finite number, got %r" % v)
-    if abs(v) > MAX_NUMBER:
+    if abs(v) > MAX_PLAUSIBLE_NUMBER:
         raise ValueError("number too large")
     return v
 
@@ -631,8 +560,7 @@ def as_number(v):
 TZ_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
 
 
-def tz_offset(tz):
-    """'+0200' or '+02:00' -> 7200 (seconds east of UTC), or None if tz is not usable."""
+def tz_offset_seconds(tz):
     m = TZ_RE.fullmatch(tz) if isinstance(tz, str) else None
     if m is None:
         return None
@@ -643,71 +571,68 @@ def tz_offset(tz):
 
 
 def parse_tz(tz):
-    """'+0200' or '+02:00' -> timezone(+2h). Falls back to UTC."""
-    off = tz_offset(tz)
-    return dt.timezone(dt.timedelta(seconds=off)) if off is not None else dt.timezone.utc
+    offset = tz_offset_seconds(tz)
+    return dt.timezone.utc if offset is None else dt.timezone(dt.timedelta(seconds=offset))
 
 
 def local_start(rec):
     return dt.datetime.fromtimestamp(rec["startTime"] / 1000, parse_tz(rec.get("timeZone", "+0000")))
 
 
+def whole_second_ms(ms):
+    return ms // 1000 * 1000
+
+
+PAUSE_MARKER_MIN_LAT = 89
+MAX_LONGITUDE = 180
+
+
 def parse_detail(detail):
-    """Return ({time_ms: {hr, alt, lat, lon}}, [pause_ms, ...])."""
-    pts, pauses = {}, []
+    samples_by_ms, pauses_ms = {}, []
     if not isinstance(detail, str) or detail.strip() in ("", "DETAIL_NULL", "null"):
-        return pts, pauses
+        return samples_by_ms, pauses_ms
     for line in detail.split("\n"):
-        kv = dict(x.split("=", 1) for x in line.split(";") if "=" in x)
-        tp = kv.get("tp")
+        values = dict(x.split("=", 1) for x in line.split(";") if "=" in x)
+        kind = values.get("tp")
         try:
-            if tp == "h-r":
-                pts.setdefault(int(kv["k"]) // 1000 * 1000, {})["hr"] = int(as_number(kv["v"]))
-            elif tp == "alti":
-                pts.setdefault(int(kv["k"]) // 1000 * 1000, {})["alt"] = float(as_number(kv["v"]))
-            elif tp == "lbs":
-                lat, lon = float(as_number(kv["lat"])), float(as_number(kv["lon"]))
-                t = int(as_number(kv["t"])) * 1000  # epoch seconds -> ms
-                if abs(lat) >= 89:
-                    pauses.append(t)  # pause marker (lat=90, lon=-80)
-                elif abs(lon) < 179 and not (lat == 0 and lon == 0):
-                    pts.setdefault(t, {}).update(lat=lat, lon=lon)
+            if kind == "h-r":
+                time_ms = whole_second_ms(int(values["k"]))
+                samples_by_ms.setdefault(time_ms, {})["hr"] = int(as_number(values["v"]))
+            elif kind == "alti":
+                time_ms = whole_second_ms(int(values["k"]))
+                samples_by_ms.setdefault(time_ms, {})["alt"] = float(as_number(values["v"]))
+            elif kind == "lbs":
+                lat, lon = float(as_number(values["lat"])), float(as_number(values["lon"]))
+                time_s = int(as_number(values["t"]))
+                if abs(lat) >= PAUSE_MARKER_MIN_LAT:
+                    pauses_ms.append(time_s * 1000)
+                elif abs(lon) <= MAX_LONGITUDE and not (lat == 0 and lon == 0):
+                    samples_by_ms.setdefault(time_s * 1000, {}).update(lat=lat, lon=lon)
         except (KeyError, ValueError):
-            pass
-    return pts, pauses
+            continue
+    return samples_by_ms, pauses_ms
 
 
 _warned_codes = set()
 
 
-def sport_info(rec, summ):
-    """Return (readable name, file name slug, TCX Sport, (FIT sport, FIT sub_sport))
-    for a workout record.
-
-    Looks up the record's subType, then summaryData.sportType, then falls back
-    to a generic workout and warns once per unknown code pair."""
-    sub, st = as_int(rec.get("subType")), as_int(summ.get("sportType"))
-    row = SPORTS.get(sub) or SPORTS_BY_SPORTTYPE.get(st)
-    if row is None:
-        row = ("Workout", "Other", "generic", "generic")
-        if (sub, st) not in _warned_codes:
-            _warned_codes.add((sub, st))
-            log("warning: unknown Huawei sport subType %s / sportType %s, labelled 'workout' "
-                "(please report it)" % (sub, st))
-    name, tcx_sport, fit_sport, fit_sub = row
-    slug = "".join(c if c.isalnum() else "-" for c in name.lower())
-    return (name, "-".join(p for p in slug.split("-") if p), tcx_sport,
-            (FIT_SPORT[fit_sport], FIT_SUB_SPORT[fit_sub]))
+def find_sport(rec, summ):
+    sub_type, sport_type = as_int(rec.get("subType")), as_int(summ.get("sportType"))
+    sport = SPORT_BY_SUB_TYPE.get(sub_type) or SPORT_BY_SPORT_TYPE.get(sport_type)
+    if sport:
+        return sport
+    if (sub_type, sport_type) not in _warned_codes:
+        _warned_codes.add((sub_type, sport_type))
+        log("warning: unknown Huawei sport subType %s / sportType %s, labelled 'workout' "
+            "(please report it)" % (sub_type, sport_type))
+    return UNKNOWN_SPORT
 
 
-def iter_workouts(src, counts=None):
-    """Yield (record, summary dict) for every workout; bad records are reported,
-    skipped and added to counts["skipped"] if a Counter is given.
+def total_kcal(summ):
+    return round(summ.get("totalCalories", 0) / 1000)
 
-    startTime/endTime are stored back on the record as ints (ms), and the
-    numeric summary fields in SUMMARY_NUMBERS as numbers; summary fields that
-    are not numbers at all are dropped, as if missing."""
-    counts = collections.Counter() if counts is None else counts
+
+def iter_workouts(src, counts):
     for f, records in load_json_files(src, WORKOUT_DIR):
         for i, rec in enumerate(records):
             try:
@@ -715,22 +640,20 @@ def iter_workouts(src, counts=None):
                 summ = json.loads(summ) if isinstance(summ, str) else summ
                 if not isinstance(summ, dict):
                     raise TypeError("summaryData is %s, not an object" % type(summ).__name__)
-                start, end = int(as_number(rec["startTime"])), int(as_number(rec["endTime"]))
-                rec["startTime"], rec["endTime"] = start, end
-                local_start(rec)  # raises if startTime is not a possible date
-                # FIT stores times as 32-bit seconds from 1989 and durations as
-                # 32-bit ms (49 days); anything outside that is not a real workout.
-                if (start < FIT_EPOCH * 1000 or end // 1000 - FIT_EPOCH > 0xFFFFFFFE
-                        or end - start > 0xFFFFFFFE):
-                    raise ValueError("impossible startTime %d / endTime %d" % (start, end))
+                start_ms, end_ms = int(as_number(rec["startTime"])), int(as_number(rec["endTime"]))
+                rec["startTime"], rec["endTime"] = start_ms, end_ms
+                start = local_start(rec)
+                if (start_ms < FIT_EPOCH * 1000 or fit_timestamp(end_ms) > FIT_MAX_VALID_UINT32
+                        or end_ms - start_ms > FIT_MAX_VALID_UINT32):
+                    raise ValueError("impossible startTime %d / endTime %d" % (start_ms, end_ms))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError,
                     RecursionError) as e:
                 log("skipping malformed record %d in %s: %s" % (i, os.path.basename(f), e))
                 counts["skipped"] += 1
                 continue
-            if end <= start:
+            if end_ms <= start_ms:
                 log("skipping record %d in %s: endTime %d is not after startTime %d"
-                    % (i, os.path.basename(f), end, start))
+                    % (i, os.path.basename(f), end_ms, start_ms))
                 counts["skipped"] += 1
                 continue
             for k in SUMMARY_NUMBERS:
@@ -739,64 +662,68 @@ def iter_workouts(src, counts=None):
                         summ[k] = as_number(summ[k])
                     except (TypeError, ValueError):
                         del summ[k]
-            yield rec, summ
+            yield rec, summ, start
 
 
 # ---------------------------------------------------------- track building
 
-def haversine(a, b):
-    r = 6371000
-    p1, p2 = math.radians(a[0]), math.radians(b[0])
-    dp, dl = p2 - p1, math.radians(b[1] - a[1])
-    return 2 * r * math.asin(math.sqrt(math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2))
+@dataclasses.dataclass
+class Point:
+    time_ms: int
+    distance_m: Optional[float]
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    alt: Optional[float] = None
+    hr: Optional[int] = None
+
+
+class Segment(NamedTuple):
+    pause_before_ms: Optional[int]
+    points: list
+
+
+def haversine_m(a, b):
+    lat1, lat2 = math.radians(a[0]), math.radians(b[0])
+    dlat, dlon = lat2 - lat1, math.radians(b[1] - a[1])
+    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(
+        math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2))
 
 
 def build_track(rec, summ):
-    """Turn a workout's detail data into track points, shared by TCX and FIT.
+    samples_by_ms, pauses_ms = parse_detail(rec.get("detailData"))
+    starting_second_ms = whole_second_ms(rec["startTime"])
+    times_ms = sorted(t for t in samples_by_ms if starting_second_ms <= t <= rec["endTime"])
 
-    Returns (segments, total distance in m). segments is a list of
-    (pause_ms, points): a new segment starts at a pause or a GPS gap, and
-    distance is not counted across the split. pause_ms is the time of the first
-    pause marker after the previous segment (None for the first segment and
-    for plain GPS gaps). Each point is a dict with "t" (ms) and, where
-    present, "lat", "lon", "alt", "hr" (only if > 0) and "dist": the GPS
-    distance so far, scaled so the last point equals the watch's summary
-    total (None before the first GPS fix). Only points between start and end
-    are kept; segments is empty when there are none."""
-    start, end = rec["startTime"], rec["endTime"]
-    pts, pauses = parse_detail(rec.get("detailData"))
-    # Point times are whole seconds, so compare them with the second it started in.
-    pts = {k: v for k, v in pts.items() if start // 1000 * 1000 <= k <= end}
+    segments = [Segment(None, [])]
+    gps_distance_m, last_position, last_fix_ms = 0.0, None, None
+    for time_ms in times_ms:
+        sample = samples_by_ms[time_ms]
+        if "lat" in sample:
+            position = sample["lat"], sample["lon"]
+            if last_position:
+                pauses_since_fix = [p for p in pauses_ms if last_fix_ms < p <= time_ms]
+                if pauses_since_fix or time_ms - last_fix_ms > GPS_GAP_MS:
+                    segments.append(Segment(min(pauses_since_fix, default=None), []))
+                else:
+                    gps_distance_m += haversine_m(last_position, position)
+            last_position, last_fix_ms = position, time_ms
+        hr = sample.get("hr", 0)
+        segments[-1].points.append(Point(
+            time_ms, round(gps_distance_m, 1) if last_position else None,
+            sample.get("lat"), sample.get("lon"), sample.get("alt"), hr if hr > 0 else None))
 
-    segments = [(None, [])]
-    dist, last, lastk = 0.0, None, None
-    for k in sorted(pts):
-        p = pts[k]
-        pt = {"t": k}
-        if "lat" in p:
-            hit = [q for q in pauses if lastk is not None and lastk < q <= k]
-            gap = lastk is not None and (k - lastk > GPS_GAP_MS or bool(hit))
-            if gap and segments[-1][1]:
-                segments.append((min(hit) if hit else None, []))
-            if last and not gap:
-                dist += haversine(last, (p["lat"], p["lon"]))
-            last, lastk = (p["lat"], p["lon"]), k
-            pt["lat"], pt["lon"] = p["lat"], p["lon"]
-        if "alt" in p:
-            pt["alt"] = p["alt"]
-        if p.get("hr", 0) > 0:
-            pt["hr"] = p["hr"]
-        pt["dist"] = round(dist, 1) if last else None
-        segments[-1][1].append(pt)
+    total_m = summ.get("totalDistance") or gps_distance_m
+    if gps_distance_m > 0 and total_m > 0:
+        scale_to_total = total_m / gps_distance_m
+        for segment in segments:
+            for point in segment.points:
+                if point.distance_m is not None:
+                    point.distance_m *= scale_to_total
+    return [segment for segment in segments if segment.points], total_m
 
-    total = summ.get("totalDistance") or dist
-    # Scale GPS distance so the last trackpoint equals the watch's summary total.
-    scale = total / dist if dist > 0 and total > 0 else 1.0
-    for _, seg in segments:
-        for pt in seg:
-            if pt["dist"] is not None:
-                pt["dist"] *= scale
-    return [s for s in segments if s[1]], total
+
+class SkipWorkout(Exception):
+    pass
 
 
 # -------------------------------------------------------------- TCX output
@@ -805,39 +732,42 @@ def iso_utc(ms):
     return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_tcx(rec, summ):
-    """Return (xml, label) or (None, reason)."""
-    name, label, sport, _ = sport_info(rec, summ)
-    start, end = rec["startTime"], rec["endTime"]
-    segments, total = build_track(rec, summ)
+def tcx_longitude(lon):
+    # The TCX schema allows -180 but not 180, which is the same meridian.
+    return -180.0 if round(lon, 7) == 180 else lon
+
+
+def build_tcx(rec, summ, sport):
+    segments, total_m = build_track(rec, summ)
     if not segments:
-        return None, "no detail data"
+        raise SkipWorkout("no detail data")
 
-    body = ""
-    for _, seg in segments:
-        body += "<Track>"
-        for pt in seg:
-            body += "<Trackpoint><Time>%s</Time>" % iso_utc(pt["t"])
-            if "lat" in pt:
-                body += ("<Position><LatitudeDegrees>%.7f</LatitudeDegrees>"
-                         "<LongitudeDegrees>%.7f</LongitudeDegrees></Position>" % (pt["lat"], pt["lon"]))
-            if "alt" in pt:
-                body += "<AltitudeMeters>%s</AltitudeMeters>" % pt["alt"]
-            if pt["dist"] is not None:
-                body += "<DistanceMeters>%.1f</DistanceMeters>" % pt["dist"]
-            if "hr" in pt:
-                body += "<HeartRateBpm><Value>%d</Value></HeartRateBpm>" % pt["hr"]
-            body += "</Trackpoint>"
-        body += "</Track>"
+    tracks = ""
+    for segment in segments:
+        tracks += "<Track>"
+        for point in segment.points:
+            tracks += "<Trackpoint><Time>%s</Time>" % iso_utc(point.time_ms)
+            if point.lat is not None:
+                tracks += ("<Position><LatitudeDegrees>%.7f</LatitudeDegrees>"
+                           "<LongitudeDegrees>%.7f</LongitudeDegrees></Position>"
+                           % (point.lat, tcx_longitude(point.lon)))
+            if point.alt is not None:
+                tracks += "<AltitudeMeters>%s</AltitudeMeters>" % point.alt
+            if point.distance_m is not None:
+                tracks += "<DistanceMeters>%.1f</DistanceMeters>" % point.distance_m
+            if point.hr is not None:
+                tracks += "<HeartRateBpm><Value>%d</Value></HeartRateBpm>" % point.hr
+            tracks += "</Trackpoint>"
+        tracks += "</Track>"
 
-    hr = ""
+    heart_rate = ""
     if summ.get("avgHeartRate", 0) > 0:
-        hr = ("<AverageHeartRateBpm><Value>%s</Value></AverageHeartRateBpm>"
-              "<MaximumHeartRateBpm><Value>%s</Value></MaximumHeartRateBpm>"
-              % (summ["avgHeartRate"], summ.get("maxHeartRate", summ["avgHeartRate"])))
-    st = iso_utc(start)
-    total_time = summ.get("totalTime") or (end - start)
-    xml = (
+        heart_rate = ("<AverageHeartRateBpm><Value>%s</Value></AverageHeartRateBpm>"
+                      "<MaximumHeartRateBpm><Value>%s</Value></MaximumHeartRateBpm>"
+                      % (summ["avgHeartRate"], summ.get("maxHeartRate", summ["avgHeartRate"])))
+    start_time = iso_utc(rec["startTime"])
+    timer_ms = summ.get("totalTime") or (rec["endTime"] - rec["startTime"])
+    return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">'
         '<Activities><Activity Sport="%s"><Id>%s</Id><Lap StartTime="%s">'
@@ -848,247 +778,303 @@ def build_tcx(rec, summ):
         "<Name>Huawei Health export</Name><UnitId>0</UnitId><ProductID>0</ProductID>"
         "<Version><VersionMajor>1</VersionMajor><VersionMinor>0</VersionMinor></Version></Creator>"
         "</Activity></Activities></TrainingCenterDatabase>"
-        % (sport, st, st, total_time / 1000, total, round(summ.get("totalCalories", 0) / 1000), hr,
-           body, name, as_int(summ.get("sportType")), as_int(rec.get("subType")), summ.get("totalSteps", 0))
+        % (sport.tcx_sport, start_time, start_time, timer_ms / 1000, total_m, total_kcal(summ), heart_rate,
+           tracks, sport.name, as_int(summ.get("sportType")), as_int(rec.get("subType")),
+           summ.get("totalSteps", 0))
     )
-    return xml, label
 
 
 # -------------------------------------------------------------- FIT output
-#
-# A minimal encoder for FIT activity files (Garmin's binary format). FIT lets
-# Garmin Connect set the real activity type from session.sport/sub_sport,
-# which TCX cannot. Message and field numbers, base types, scales and enum
-# values are from the FIT profile (FIT SDK 21.223, Profile.xlsx) and follow the
-# SDK's "Encoding Activity Files" cookbook: file_id, device_info, timer start
-# event, records (with timer stop/start events around pauses), timer stop
-# event, lap, session, activity.
 
-FIT_EPOCH = 631065600  # 1989-12-31T00:00:00Z as a Unix timestamp
-FIT_PROFILE_VERSION = 21223  # header encoding: major * 1000 + minor
-FIT_MANUFACTURER = 255  # "development": no real device or vendor is claimed
+# Names and numbers are from the FIT profile (FIT SDK 21.223, Profile.xlsx); the
+# message order follows the SDK's "Encoding Activity Files" cookbook.
+FIT_EPOCH = int(dt.datetime(1989, 12, 31, tzinfo=dt.timezone.utc).timestamp())
+FIT_MAX_VALID_UINT32 = 0xFFFFFFFE
+FIT_HEADER_SIZE = 14
+FIT_PROTOCOL_VERSION = 0x20
+FIT_PROFILE_VERSION = 21223
+FIT_DEFINITION_MESSAGE = 0x40
+FIT_MAX_LOCAL_TYPES = 16
+FIT_MANUFACTURER_DEVELOPMENT = 255
 FIT_PRODUCT = 0
-FIT_CREATOR = "huawei_to_garmin"
+FIT_PRODUCT_NAME = "huawei_to_garmin"
 
-# base type name -> (FIT base type byte, struct format, lowest, highest valid value)
-_FIT_TYPES = {
-    "enum": (0x00, "B", 0, 0xFE),
-    "uint8": (0x02, "B", 0, 0xFE),
-    "uint16": (0x84, "H", 0, 0xFFFE),
-    "sint32": (0x85, "i", -0x7FFFFFFF, 0x7FFFFFFE),
-    "uint32": (0x86, "I", 0, 0xFFFFFFFE),
-    "uint32z": (0x8C, "I", 1, 0xFFFFFFFF),
-    "string": (0x07, None, None, None),
+FIT_FILE_ACTIVITY = 4
+FIT_DEVICE_INDEX_CREATOR = 0
+FIT_EVENT_TIMER, FIT_EVENT_ACTIVITY = 0, 26
+FIT_EVENT_TYPE_START, FIT_EVENT_TYPE_STOP, FIT_EVENT_TYPE_STOP_ALL = 0, 1, 4
+FIT_LAP_TRIGGER_SESSION_END = 7
+FIT_SESSION_TRIGGER_ACTIVITY_END = 0
+FIT_ACTIVITY_MANUAL = 0
+FIT_DISPLAY_MEASURE_METRIC = 0
+
+
+class FitNumberType(NamedTuple):
+    code: int
+    struct_format: str
+    min_valid: int
+    max_valid: int
+
+
+FIT_NUMBER_TYPES = {
+    "enum": FitNumberType(0x00, "B", 0, 0xFE),
+    "uint8": FitNumberType(0x02, "B", 0, 0xFE),
+    "uint16": FitNumberType(0x84, "H", 0, 0xFFFE),
+    "sint32": FitNumberType(0x85, "i", -0x7FFFFFFF, 0x7FFFFFFE),
+    "uint32": FitNumberType(0x86, "I", 0, FIT_MAX_VALID_UINT32),
+    "uint32z": FitNumberType(0x8C, "I", 1, 0xFFFFFFFF),
 }
-_FIT_CRC_TABLE = (0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401,
-                  0xA001, 0x6C00, 0x7800, 0xB401, 0x5000, 0x9C01, 0x8801, 0x4400)
+FIT_STRING_CODE = 0x07
+FIT_MESSAGES = {
+    "file_id": (0, {
+        "type": (0, "enum"), "manufacturer": (1, "uint16"), "product": (2, "uint16"),
+        "serial_number": (3, "uint32z"), "time_created": (4, "uint32"),
+        "product_name": (8, "string")}),
+    "device_info": (23, {
+        "timestamp": (253, "uint32"), "device_index": (0, "uint8"), "manufacturer": (2, "uint16"),
+        "serial_number": (3, "uint32z"), "product": (4, "uint16"),
+        "software_version": (5, "uint16"), "product_name": (27, "string")}),
+    "event": (21, {
+        "timestamp": (253, "uint32"), "event": (0, "enum"), "event_type": (1, "enum"),
+        "event_group": (4, "uint8")}),
+    "record": (20, {
+        "timestamp": (253, "uint32"), "position_lat": (0, "sint32"), "position_long": (1, "sint32"),
+        "altitude": (2, "uint16"), "enhanced_altitude": (78, "uint32"), "heart_rate": (3, "uint8"),
+        "distance": (5, "uint32")}),
+    "lap": (19, {
+        "message_index": (254, "uint16"), "timestamp": (253, "uint32"), "start_time": (2, "uint32"),
+        "start_position_lat": (3, "sint32"), "start_position_long": (4, "sint32"),
+        "end_position_lat": (5, "sint32"), "end_position_long": (6, "sint32"),
+        "total_elapsed_time": (7, "uint32"), "total_timer_time": (8, "uint32"),
+        "total_distance": (9, "uint32"), "total_calories": (11, "uint16"),
+        "avg_heart_rate": (15, "uint8"), "max_heart_rate": (16, "uint8"),
+        "lap_trigger": (24, "enum"), "sport": (25, "enum"), "sub_sport": (39, "enum")}),
+    "session": (18, {
+        "message_index": (254, "uint16"), "timestamp": (253, "uint32"), "start_time": (2, "uint32"),
+        "start_position_lat": (3, "sint32"), "start_position_long": (4, "sint32"),
+        "sport": (5, "enum"), "sub_sport": (6, "enum"),
+        "total_elapsed_time": (7, "uint32"), "total_timer_time": (8, "uint32"),
+        "total_distance": (9, "uint32"), "total_cycles": (10, "uint32"),
+        "total_calories": (11, "uint16"), "avg_heart_rate": (16, "uint8"),
+        "max_heart_rate": (17, "uint8"), "first_lap_index": (25, "uint16"), "num_laps": (26, "uint16"),
+        "trigger": (28, "enum"), "pool_length": (44, "uint16"), "pool_length_unit": (46, "enum"),
+        "num_active_lengths": (47, "uint16"), "min_heart_rate": (64, "uint8")}),
+    "activity": (34, {
+        "timestamp": (253, "uint32"), "total_timer_time": (0, "uint32"), "num_sessions": (1, "uint16"),
+        "type": (2, "enum"), "event": (3, "enum"), "event_type": (4, "enum"),
+        "local_timestamp": (5, "uint32")}),
+}
 
-# message numbers (profile "mesg_num")
-FIT_FILE_ID, FIT_DEVICE_INFO, FIT_EVENT, FIT_RECORD = 0, 23, 21, 20
-FIT_LAP, FIT_SESSION, FIT_ACTIVITY = 19, 18, 34
+FIT_CRC_TABLE = (0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401,
+                 0xA001, 0x6C00, 0x7800, 0xB401, 0x5000, 0x9C01, 0x8801, 0x4400)
 
 
-def fit_crc(data, crc=0):
-    """FIT CRC-16 (from the FIT protocol document)."""
+def fit_crc(data):
+    crc = 0
     for b in data:
-        for nib in (b & 0xF, b >> 4):
-            tmp = _FIT_CRC_TABLE[crc & 0xF]
+        for nibble in (b & 0xF, b >> 4):
+            tmp = FIT_CRC_TABLE[crc & 0xF]
             crc = (crc >> 4) & 0x0FFF
-            crc ^= tmp ^ _FIT_CRC_TABLE[nib]
+            crc ^= tmp ^ FIT_CRC_TABLE[nibble]
     return crc
 
 
-class FitWriter:
-    """Writes FIT data messages with normal headers, little endian, no
-    compressed timestamps and no developer fields."""
+def encode_fit_value(base_type, value):
+    if base_type == "string":
+        return FIT_STRING_CODE, value.encode("utf-8")[:254] + b"\0"
+    number = FIT_NUMBER_TYPES[base_type]
+    clamped = min(number.max_valid, max(number.min_valid, int(round(value))))
+    return number.code, struct.pack("<" + number.struct_format, clamped)
 
+
+class FitWriter:
     def __init__(self):
         self.data = bytearray()
-        self.local = {}  # definition -> local message type (0..15)
+        self.local_types = {}
 
-    def write(self, mesg_num, fields):
-        """fields: [(field number, base type name, value)]; None values are left out.
-        Numbers are rounded and clamped into the type's valid range."""
-        vals = []
-        for num, bt, v in fields:
-            if v is None:
-                continue
-            code, fmt, lo, hi = _FIT_TYPES[bt]
-            if fmt is None:
-                raw = v.encode("utf-8")[:254] + b"\0"
-            else:
-                raw = struct.pack("<" + fmt, min(hi, max(lo, int(round(v)))))
-            vals.append((num, code, raw))
-        key = (mesg_num,) + tuple((num, code, len(raw)) for num, code, raw in vals)
-        local = self.local.get(key)
-        if local is None:
-            if len(self.local) == 16:
-                self.local.clear()
-            local = self.local[key] = len(self.local)
-            self.data += struct.pack("<BBBHB", 0x40 | local, 0, 0, mesg_num, len(vals))
-            for num, code, raw in vals:
-                self.data += struct.pack("<BBB", num, len(raw), code)
-        self.data.append(local)
-        for _, _, raw in vals:
+    def write(self, message, **values):
+        message_number, fields = FIT_MESSAGES[message]
+        encoded = []
+        for name, value in values.items():
+            if value is not None:
+                field_number, base_type = fields[name]
+                encoded.append((field_number,) + encode_fit_value(base_type, value))
+        definition = (message_number,) + tuple((number, code, len(raw)) for number, code, raw in encoded)
+        local_type = self.local_types.get(definition)
+        if local_type is None:
+            if len(self.local_types) == FIT_MAX_LOCAL_TYPES:
+                self.local_types.clear()
+            local_type = self.local_types[definition] = len(self.local_types)
+            reserved = little_endian = 0
+            self.data += struct.pack("<BBBHB", FIT_DEFINITION_MESSAGE | local_type, reserved,
+                                     little_endian, message_number, len(encoded))
+            for field_number, code, raw in encoded:
+                self.data += struct.pack("<BBB", field_number, len(raw), code)
+        self.data.append(local_type)
+        for _, _, raw in encoded:
             self.data += raw
 
     def to_bytes(self):
-        header = struct.pack("<BBHI4s", 14, 0x20, FIT_PROFILE_VERSION, len(self.data), b".FIT")
-        out = header + struct.pack("<H", fit_crc(header)) + bytes(self.data)
-        return out + struct.pack("<H", fit_crc(out))
+        header = struct.pack("<BBHI4s", FIT_HEADER_SIZE, FIT_PROTOCOL_VERSION, FIT_PROFILE_VERSION,
+                             len(self.data), b".FIT")
+        content = header + struct.pack("<H", fit_crc(header)) + bytes(self.data)
+        return content + struct.pack("<H", fit_crc(content))
+
+
+def fit_timestamp(ms):
+    return ms // 1000 - FIT_EPOCH
 
 
 def semicircles(deg):
-    return deg * (2 ** 31 / 180.0)
+    return deg * (2 ** 31 / 180.0) if deg is not None else None
 
 
-def swim_info(summ, sub_sport):
-    """(pool length m, number of lengths, total strokes) for pool swims, else Nones.
-
-    Huawei lists one entry per pool length in summaryData.mSwimSegments
-    (mDistance = pool length, mPullTimes = strokes)."""
-    segs = summ.get("mSwimSegments")
-    if sub_sport != FIT_SUB_SPORT["lap_swimming"] or not isinstance(segs, list) or not segs:
+def swim_info(summ, sport):
+    lengths = summ.get("mSwimSegments")
+    if sport.fit_sub_sport != "lap_swimming" or not isinstance(lengths, list) or not lengths:
         return None, None, None
-    segs = [s for s in segs if isinstance(s, dict)]
-    lengths = {s.get("mDistance") for s in segs}
-    pool = lengths.pop() if len(lengths) == 1 else None
-    pool = pool if isinstance(pool, (int, float)) and pool > 0 else None
-    strokes = sum(s.get("mPullTimes") or 0 for s in segs
-                  if isinstance(s.get("mPullTimes"), (int, float)))
-    return pool, len(segs), strokes or None
+    lengths = [length for length in lengths if isinstance(length, dict)]
+    distances_m = {length.get("mDistance") for length in lengths}
+    pool_length_m = distances_m.pop() if len(distances_m) == 1 else None
+    if not isinstance(pool_length_m, (int, float)) or not pool_length_m > 0:
+        pool_length_m = None
+    strokes = sum(length.get("mPullTimes") or 0 for length in lengths
+                  if isinstance(length.get("mPullTimes"), (int, float)))
+    return pool_length_m, len(lengths), strokes or None
 
 
-def build_fit(rec, summ):
-    """Return (FIT file bytes, label).
+def build_fit(rec, summ, sport):
+    start_ms, end_ms = rec["startTime"], rec["endTime"]
+    start_time, end_time = fit_timestamp(start_ms), fit_timestamp(end_ms)
+    segments, total_m = build_track(rec, summ)
+    points = [point for segment in segments for point in segment.points]
+    if not points:
+        points = [Point(start_ms, distance_m=0), Point(end_ms, distance_m=total_m)]
+    positions = [(semicircles(point.lat), semicircles(point.lon)) for point in points
+                 if point.lat is not None]
+    start_lat, start_long = positions[0] if positions else (None, None)
+    end_lat, end_long = positions[-1] if positions else (None, None)
 
-    Workouts without usable detail data still become a valid, summary-only
-    activity: lap and session totals plus two records (start and end) that
-    carry only time and distance."""
-    name, label, _, (sport, sub_sport) = sport_info(rec, summ)
-    start, end = rec["startTime"], rec["endTime"]
-    segments, total = build_track(rec, summ)
-    points = [pt for _, seg in segments for pt in seg]
-    gps = [pt for pt in points if "lat" in pt]
-
-    def ts(ms):
-        return ms // 1000 - FIT_EPOCH
-
-    t0, t1 = ts(start), ts(end)
-    elapsed_ms = end - start
+    elapsed_ms = end_ms - start_ms
     timer_ms = min(summ.get("totalTime") or elapsed_ms, elapsed_ms)
-    # Same workout -> same serial, so re-exported files look identical to Garmin.
-    serial = (start // 1000) & 0xFFFFFFFF or 1
-    calories = round(summ.get("totalCalories", 0) / 1000)
     avg_hr = max_hr = min_hr = None
     if summ.get("avgHeartRate", 0) > 0:
         avg_hr = summ["avgHeartRate"]
         max_hr = summ.get("maxHeartRate", avg_hr)
         min_hr = summ.get("minHeartRate") if summ.get("minHeartRate", 0) > 0 else None
-    pos0 = (semicircles(gps[0]["lat"]), semicircles(gps[0]["lon"])) if gps else (None, None)
-    pos1 = (semicircles(gps[-1]["lat"]), semicircles(gps[-1]["lon"])) if gps else (None, None)
-    pool, lengths, strokes = swim_info(summ, sub_sport)
-    tz = tz_offset(rec.get("timeZone"))
+    pool_length_m, num_lengths, strokes = swim_info(summ, sport)
+    utc_offset = tz_offset_seconds(rec.get("timeZone"))
+    repeatable_serial = (start_ms // 1000) & 0xFFFFFFFF
 
     w = FitWriter()
-    w.write(FIT_FILE_ID, [(0, "enum", 4),  # type = activity
-                          (1, "uint16", FIT_MANUFACTURER), (2, "uint16", FIT_PRODUCT),
-                          (3, "uint32z", serial), (4, "uint32", t0),
-                          (8, "string", FIT_CREATOR)])
-    w.write(FIT_DEVICE_INFO, [(253, "uint32", t0), (0, "uint8", 0),  # device_index = creator
-                              (2, "uint16", FIT_MANUFACTURER), (4, "uint16", FIT_PRODUCT),
-                              (3, "uint32z", serial), (5, "uint16", 100),  # version 1.00
-                              (27, "string", FIT_CREATOR)])
+    w.write("file_id", type=FIT_FILE_ACTIVITY, manufacturer=FIT_MANUFACTURER_DEVELOPMENT,
+            product=FIT_PRODUCT, serial_number=repeatable_serial, time_created=start_time,
+            product_name=FIT_PRODUCT_NAME)
+    w.write("device_info", timestamp=start_time, device_index=FIT_DEVICE_INDEX_CREATOR,
+            manufacturer=FIT_MANUFACTURER_DEVELOPMENT, product=FIT_PRODUCT,
+            serial_number=repeatable_serial, software_version=100, product_name=FIT_PRODUCT_NAME)
 
-    def timer_event(t, event_type):  # event = timer; type start (0) / stop_all (4)
-        w.write(FIT_EVENT, [(253, "uint32", t), (0, "enum", 0), (1, "enum", event_type),
-                            (4, "uint8", 0)])
+    def write_timer_event(ms, event_type):
+        w.write("event", timestamp=fit_timestamp(ms), event=FIT_EVENT_TIMER, event_type=event_type,
+                event_group=0)
 
-    timer_event(t0, 0)
-    if not points:
-        # Summary-only workout: two records (start at 0 m, end at the total)
-        # so the file still has the usual record messages.
-        points = [{"t": start, "dist": 0}, {"t": end, "dist": total}]
-    # Pause markers stop the timer; it restarts at the first point after them.
-    events = []
-    for pause, seg in segments[1:]:
-        if pause is not None:
-            events += [(pause, 4), (seg[0]["t"], 0)]
-    ei = 0
-    for pt in points:
-        while ei < len(events) and events[ei][0] <= pt["t"]:
-            timer_event(ts(events[ei][0]), events[ei][1])
-            ei += 1
-        alt = pt.get("alt")
-        w.write(FIT_RECORD, [
-            (253, "uint32", ts(pt["t"])),
-            (0, "sint32", semicircles(pt["lat"]) if "lat" in pt else None),
-            (1, "sint32", semicircles(pt["lon"]) if "lon" in pt else None),
-            (2, "uint16", (alt + 500) * 5 if alt is not None else None),  # altitude
-            (78, "uint32", (alt + 500) * 5 if alt is not None else None),  # enhanced_altitude
-            (3, "uint8", pt.get("hr")),
-            (5, "uint32", pt["dist"] * 100 if pt["dist"] is not None else None),
-        ])
-    timer_event(t1, 4)
+    write_timer_event(start_ms, FIT_EVENT_TYPE_START)
+    timer_changes = []
+    for segment in segments[1:]:
+        if segment.pause_before_ms is not None:
+            timer_changes += [(segment.pause_before_ms, FIT_EVENT_TYPE_STOP_ALL),
+                              (segment.points[0].time_ms, FIT_EVENT_TYPE_START)]
+    for point in points:
+        while timer_changes and timer_changes[0][0] <= point.time_ms:
+            write_timer_event(*timer_changes.pop(0))
+        altitude = (point.alt + 500) * 5 if point.alt is not None else None
+        w.write("record", timestamp=fit_timestamp(point.time_ms),
+                position_lat=semicircles(point.lat), position_long=semicircles(point.lon),
+                altitude=altitude, enhanced_altitude=altitude, heart_rate=point.hr,
+                distance=point.distance_m * 100 if point.distance_m is not None else None)
+    write_timer_event(end_ms, FIT_EVENT_TYPE_STOP_ALL)
 
-    totals = [(2, "uint32", t0),  # start_time
-              (3, "sint32", pos0[0]), (4, "sint32", pos0[1]),  # start_position
-              (7, "uint32", elapsed_ms), (8, "uint32", timer_ms),  # elapsed / timer, ms
-              (9, "uint32", total * 100), (11, "uint16", calories)]  # distance cm, kcal
-    w.write(FIT_LAP, [(254, "uint16", 0), (253, "uint32", t1)] + totals + [
-        (5, "sint32", pos1[0]), (6, "sint32", pos1[1]),  # end_position
-        (15, "uint8", avg_hr), (16, "uint8", max_hr),
-        (24, "enum", 7),  # lap_trigger = session_end
-        (25, "enum", sport), (39, "enum", sub_sport)])
-    w.write(FIT_SESSION, [(254, "uint16", 0), (253, "uint32", t1)] + totals + [
-        (5, "enum", sport), (6, "enum", sub_sport),
-        (16, "uint8", avg_hr), (17, "uint8", max_hr), (64, "uint8", min_hr),
-        (25, "uint16", 0), (26, "uint16", 1),  # first_lap_index, num_laps
-        (28, "enum", 0),  # trigger = activity_end
-        (10, "uint32", strokes),  # total_cycles (= total_strokes for swims)
-        (44, "uint16", pool * 100 if pool else None),  # pool_length
-        (46, "enum", 0 if pool else None),  # pool_length_unit = metric
-        (47, "uint16", lengths)])  # num_active_lengths
-    # local_timestamp: end time in the workout's own time zone (Huawei's
-    # timeZone field); left out when the record has no usable time zone.
-    w.write(FIT_ACTIVITY, [(253, "uint32", t1), (0, "uint32", timer_ms),
-                           (1, "uint16", 1),  # num_sessions
-                           (2, "enum", 0),  # type = manual
-                           (3, "enum", 26), (4, "enum", 1),  # event activity, stop
-                           (5, "uint32", t1 + tz if tz is not None else None)])
-    return w.to_bytes(), label
+    totals = dict(start_time=start_time, start_position_lat=start_lat, start_position_long=start_long,
+                  total_elapsed_time=elapsed_ms, total_timer_time=timer_ms,
+                  total_distance=total_m * 100, total_calories=total_kcal(summ))
+    sport_codes = dict(sport=FIT_SPORT[sport.fit_sport], sub_sport=FIT_SUB_SPORT[sport.fit_sub_sport])
+    w.write("lap", message_index=0, timestamp=end_time, **totals,
+            end_position_lat=end_lat, end_position_long=end_long,
+            avg_heart_rate=avg_hr, max_heart_rate=max_hr,
+            lap_trigger=FIT_LAP_TRIGGER_SESSION_END, **sport_codes)
+    w.write("session", message_index=0, timestamp=end_time, **totals, **sport_codes,
+            avg_heart_rate=avg_hr, max_heart_rate=max_hr, min_heart_rate=min_hr,
+            first_lap_index=0, num_laps=1, trigger=FIT_SESSION_TRIGGER_ACTIVITY_END,
+            total_cycles=strokes, pool_length=pool_length_m * 100 if pool_length_m else None,
+            pool_length_unit=FIT_DISPLAY_MEASURE_METRIC if pool_length_m else None,
+            num_active_lengths=num_lengths)
+    w.write("activity", timestamp=end_time, total_timer_time=timer_ms, num_sessions=1,
+            type=FIT_ACTIVITY_MANUAL, event=FIT_EVENT_ACTIVITY, event_type=FIT_EVENT_TYPE_STOP,
+            local_timestamp=end_time + utc_offset if utc_offset is not None else None)
+    return w.to_bytes()
 
 
 # ------------------------------------------------------------------- steps
 
+@dataclasses.dataclass
+class DayTotal:
+    steps: float = 0
+    distance_m: float = 0
+
+
 def daily_steps(src):
-    """{'YYYY-MM-DD': [steps, distance_m]} summed over all per-minute records."""
-    days = collections.defaultdict(lambda: [0, 0])
+    days = collections.defaultdict(DayTotal)
     for f, entries in load_json_files(src, STEPS_DIR):
-        for e in entries:
+        for entry in entries:
             try:
-                rd = str(e["recordDay"])
-                key = "%s-%s-%s" % (rd[:4], rd[4:6], rd[6:8])
-                dt.date.fromisoformat(key)  # raises if recordDay is not a date
-                for r in e.get("sportDataUserData") or []:
-                    for b in r.get("sportBasicInfos") or []:
+                digits = str(entry["recordDay"])
+                day = dt.date.fromisoformat(
+                    "%s-%s-%s" % (digits[:4], digits[4:6], digits[6:8])).isoformat()
+                for group in entry.get("sportDataUserData") or []:
+                    for info in group.get("sportBasicInfos") or []:
                         try:
-                            steps = as_number(b.get("steps", 0) or 0)
-                            dist = as_number(b.get("distance", 0) or 0)
-                            x = days[key]
-                            x[0] += steps
-                            x[1] += dist
-                        except (TypeError, ValueError, AttributeError, OverflowError) as ex:
+                            steps = as_number(info.get("steps", 0) or 0)
+                            distance_m = as_number(info.get("distance", 0) or 0)
+                            days[day].steps += steps
+                            days[day].distance_m += distance_m
+                        except (TypeError, ValueError, AttributeError, OverflowError) as e:
                             log("skipping malformed steps entry in %s: %s"
-                                % (os.path.basename(f), ex))
-            except (KeyError, TypeError, ValueError, AttributeError) as ex:
-                log("skipping malformed steps entry in %s: %s" % (os.path.basename(f), ex))
+                                % (os.path.basename(f), e))
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                log("skipping malformed steps entry in %s: %s" % (os.path.basename(f), e))
     return dict(sorted(days.items()))
 
 
-def fitbit_row(day, steps, dist_m, units):
-    d = dist_m / 1000 if units == "km" else dist_m / 1609.344
-    return '"%s","0","%s","%s","0","0","0","0","0","0"' % (day, format(int(steps), ","), format(d, ",.2f"))
+def without_zero_days(days):
+    # Garmin's importer never finishes a file that contains a day with 0 steps.
+    return {day: total for day, total in days.items() if int(total.steps) != 0}
+
+
+def last_day_of_file(first_day, chunk_days):
+    if not chunk_days:
+        return first_day[:7] + "-31"
+    try:
+        return (dt.date.fromisoformat(first_day) + dt.timedelta(days=chunk_days - 1)).isoformat()
+    except OverflowError:
+        return dt.date.max.isoformat()
+
+
+def split_into_files(days, chunk_days):
+    file_days, last_day = [], ""
+    for day in days:
+        if day > last_day:
+            if file_days:
+                yield file_days
+            file_days, last_day = [], last_day_of_file(day, chunk_days)
+        file_days.append(day)
+    if file_days:
+        yield file_days
+
+
+def fitbit_row(day, total, units):
+    distance = total.distance_m / (1000 if units == "km" else METRES_PER_MILE)
+    return '"%s","0","%s","%s","0","0","0","0","0","0"' % (
+        day, format(int(total.steps), ","), format(distance, ",.2f"))
 
 
 # ---------------------------------------------------------------- commands
@@ -1098,121 +1084,99 @@ def cmd_workouts(args, outdir=None):
     out = outdir or args.output or "huawei_%s" % fmt
     build = build_fit if fmt == "fit" else build_tcx
     os.makedirs(out, exist_ok=True)
-    written, counts, used = 0, collections.Counter(), set()
-    for rec, summ in iter_workouts(args.input, counts):
-        loc = local_start(rec)
-        day = loc.strftime("%Y-%m-%d")
+    counts, used_names = collections.Counter(), set()
+    for rec, summ, start in iter_workouts(args.input, counts):
+        day = start.strftime("%Y-%m-%d")
         if (args.date_from and day < args.date_from) or (args.date_to and day > args.date_to):
             continue
+        sport = find_sport(rec, summ)
         try:
-            data, label = build(rec, summ)
-        except Exception as e:  # never let one bad record stop the run
-            data, label = None, "error: %s" % e
-        if data is None:
-            log("skipping workout %s (%s): %s"
-                % (loc.strftime("%Y-%m-%d %H:%M"), sport_info(rec, summ)[0], label))
+            data = build(rec, summ, sport)
+        except Exception as e:
+            reason = str(e) if isinstance(e, SkipWorkout) else "error: %s" % e
+            log("skipping workout %s (%s): %s" % (start.strftime("%Y-%m-%d %H:%M"), sport.name, reason))
             counts["skipped"] += 1
             continue
-        name = "%s_%s" % (loc.strftime("%Y-%m-%d_%H%M"), label)
-        n = 2
-        fname = name
-        while fname in used:
-            fname = "%s_%d" % (name, n)
+        base_name = "%s_%s" % (start.strftime("%Y-%m-%d_%H%M"), sport.slug)
+        name, n = base_name, 2
+        while name in used_names:
+            name = "%s_%d" % (base_name, n)
             n += 1
-        used.add(fname)
+        used_names.add(name)
         if fmt == "fit":
-            with open(os.path.join(out, fname + ".fit"), "wb") as fh:
+            with open(os.path.join(out, name + ".fit"), "wb") as fh:
                 fh.write(data)
         else:
-            with open(os.path.join(out, fname + ".tcx"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(out, name + ".tcx"), "w", encoding="utf-8") as fh:
                 fh.write(data)
-        written += 1
-    print("workouts: wrote %d %s files to %s, skipped %d" % (written, fmt.upper(), out, counts["skipped"]))
+    print("workouts: wrote %d %s files to %s, skipped %d"
+          % (len(used_names), fmt.upper(), out, counts["skipped"]))
 
 
 def cmd_steps(args, outdir=None):
     out = outdir or args.output
-    days = daily_steps(args.input)
-    sel = [(k, v) for k, v in days.items()
-           if (not args.date_from or k >= args.date_from)
-           and (not args.date_to or k <= args.date_to)
-           and (not args.exclude_from or k < args.exclude_from)]
-    # Garmin's Fitbit importer never finishes ("still processing") on a file
-    # that contains a day with 0 steps, so such days are left out.
-    zero = sum(1 for _, v in sel if int(v[0]) == 0)
-    sel = [(k, v) for k, v in sel if int(v[0]) != 0]
-    if not sel:
+    selected = {day: total for day, total in daily_steps(args.input).items()
+                if (not args.date_from or day >= args.date_from)
+                and (not args.date_to or day <= args.date_to)
+                and (not args.exclude_from or day < args.exclude_from)}
+    days = without_zero_days(selected)
+    if not days:
         print("steps: no days with steps in the selected range, nothing written")
         return
     os.makedirs(out, exist_ok=True)
-    files = 0
-    # One file per calendar month by default, or with --chunk-days N files
-    # that each span at most N calendar days.
-    i = 0
-    while i < len(sel):
-        if args.chunk_days:
-            first = dt.date.fromisoformat(sel[i][0])
-            try:
-                limit = (first + dt.timedelta(days=args.chunk_days - 1)).isoformat()
-            except OverflowError:  # past the year 9999
-                limit = dt.date.max.isoformat()
-        else:
-            limit = sel[i][0][:7] + "-99"  # last day of the month
-        part = []
-        while i < len(sel) and sel[i][0] <= limit:
-            part.append(sel[i])
-            i += 1
-        lines = FITBIT_HEADER + [fitbit_row(k, v[0], v[1], args.units) for k, v in part]
-        fname = os.path.join(out, "steps_%s_to_%s.csv" % (part[0][0], part[-1][0]))
-        with open(fname, "w", encoding="utf-8", newline="") as fh:
+    file_count = 0
+    for file_days in split_into_files(days, args.chunk_days):
+        lines = FITBIT_HEADER + [fitbit_row(day, days[day], args.units) for day in file_days]
+        path = os.path.join(out, "steps_%s_to_%s.csv" % (file_days[0], file_days[-1]))
+        with open(path, "w", encoding="utf-8", newline="") as fh:
             fh.write("\n".join(lines) + "\n")
-        files += 1
-    tot_steps = sum(v[0] for _, v in sel)
-    tot_dist = sum(v[1] for _, v in sel) / 1000
+        file_count += 1
+    total_steps = sum(total.steps for total in days.values())
+    total_km = sum(total.distance_m for total in days.values()) / 1000
     print("steps: wrote %d days (%s .. %s) in %d CSV file(s) to %s; total %s steps, %.2f km"
-          % (len(sel), sel[0][0], sel[-1][0], files, out, format(tot_steps, ","), tot_dist))
-    if zero:
-        print("       left out %d day(s) with 0 steps (Garmin's importer stalls on them)" % zero)
+          % (len(days), min(days), max(days), file_count, out, format(total_steps, ","), total_km))
+    zero_days = len(selected) - len(days)
+    if zero_days:
+        print("       left out %d day(s) with 0 steps (Garmin's importer stalls on them)" % zero_days)
     print("       In Garmin's 'Import Fitbit Data' dialog choose Length Units=%s, "
           "Date Format=2026-12-31, Number Format=1,234.56"
           % ("Kilometers" if args.units == "km" else "Miles"))
 
 
 def cmd_summary(args):
-    types = collections.Counter()
+    workouts_by_sport = collections.Counter()
     no_detail = 0
     dates = []
-    for rec, summ in iter_workouts(args.input):
-        dates.append(local_start(rec).strftime("%Y-%m-%d"))
-        types[sport_info(rec, summ)[0]] += 1
-        if not parse_detail(rec.get("detailData"))[0]:
+    for rec, summ, start in iter_workouts(args.input, collections.Counter()):
+        dates.append(start.strftime("%Y-%m-%d"))
+        workouts_by_sport[find_sport(rec, summ).name] += 1
+        samples_by_ms, _ = parse_detail(rec.get("detailData"))
+        if not samples_by_ms:
             no_detail += 1
     print("Workouts: %d" % len(dates), end="")
     if dates:
         print(" (%s .. %s), %d without usable detail data (summary-only in FIT, skipped in TCX)"
               % (min(dates), max(dates), no_detail))
-        for t, c in types.most_common():
-            print("  %-22s %d" % (t, c))
+        for name, count in workouts_by_sport.most_common():
+            print("  %-22s %d" % (name, count))
     else:
         print()
     all_days = daily_steps(args.input)
-    # Same rule as the steps command: days with 0 steps are not written.
-    days = {k: v for k, v in all_days.items() if int(v[0]) != 0}
-    zero = len(all_days) - len(days)
+    days = without_zero_days(all_days)
+    zero_days = len(all_days) - len(days)
     if not days:
-        print("Daily steps: none found" + (" (%d day(s) with 0 steps)" % zero if zero else ""))
+        print("Daily steps: none found" + (" (%d day(s) with 0 steps)" % zero_days if zero_days else ""))
         return
-    total = sum(v[0] for v in days.values())
     print("Daily steps: %d days with steps (%s .. %s), %s steps total"
-          % (len(days), min(days), max(days), format(total, ",")))
-    if zero:
-        print("  plus %d day(s) with 0 steps, which the steps command leaves out" % zero)
-    months = collections.defaultdict(list)
-    for k, v in days.items():
-        months[k[:7]].append(v[0])
+          % (len(days), min(days), max(days), format(sum(total.steps for total in days.values()), ",")))
+    if zero_days:
+        print("  plus %d day(s) with 0 steps, which the steps command leaves out" % zero_days)
+    steps_by_month = collections.defaultdict(list)
+    for day, total in days.items():
+        steps_by_month[day[:7]].append(total.steps)
     print("  month    days  avg steps/day")
-    for m, vals in sorted(months.items()):
-        print("  %s  %4d  %13s" % (m, len(vals), format(round(sum(vals) / len(vals)), ",")))
+    for month, steps in sorted(steps_by_month.items()):
+        print("  %s  %4d  %13s" % (month, len(steps), format(round(sum(steps) / len(steps)), ",")))
 
 
 def cmd_all(args):
@@ -1236,28 +1200,26 @@ def main(argv=None):
                     "HUAWEI_HEALTH_....zip itself (the password is asked for, or read from "
                     "--password-file or the %s environment variable) or its extracted "
                     "folder." % PASSWORD_ENV,
-        epilog="Run '%(prog)s <command> -h' for command options. See the top of this file for "
-               "import instructions.")
+        epilog="Run '%(prog)s <command> -h' for command options. Import instructions: " + README_URL)
     sub = p.add_subparsers(dest="command", metavar="command")
     sub.required = True
 
-    def input_opts(sp):
+    def add_input(sp):
         sp.add_argument("input", help="the Huawei Health export: the HUAWEI_HEALTH_....zip file "
                                       "or its extracted folder")
         sp.add_argument("--password-file", metavar="FILE",
                         help="read the zip password from the first line of FILE instead of "
                              "asking for it (or set %s)" % PASSWORD_ENV)
 
-    def common(sp, out_default=None, out_help="output folder (default: %(default)s)"):
-        input_opts(sp)
-        if out_default is not None:
-            sp.add_argument("-o", "--output", default=out_default or None, help=out_help)
+    def add_input_output_dates(sp, default_output, output_help="output folder (default: %(default)s)"):
+        add_input(sp)
+        sp.add_argument("-o", "--output", default=default_output, help=output_help)
         sp.add_argument("--from", dest="date_from", type=date_arg, metavar="YYYY-MM-DD",
                         help="first day to include")
         sp.add_argument("--to", dest="date_to", type=date_arg, metavar="YYYY-MM-DD",
                         help="last day to include")
 
-    def steps_opts(sp):
+    def add_steps_options(sp):
         sp.add_argument("--exclude-from", type=date_arg, metavar="YYYY-MM-DD",
                         help="leave out this day and every later day (e.g. the first day your "
                              "Garmin watch recorded steps)")
@@ -1279,31 +1241,31 @@ def main(argv=None):
                      "and file name say what it was). Pick one format: importing FIT files for "
                      "workouts already imported as TCX creates duplicate activities.")
 
-    def format_opt(sp):
+    def add_format(sp):
         sp.add_argument("--format", choices=("fit", "tcx"), default="fit",
                         help="workout file format (default: %(default)s)")
 
     sp = sub.add_parser("summary", help="print counts, date ranges and monthly average steps")
-    input_opts(sp)
+    add_input(sp)
     sp.set_defaults(func=cmd_summary)
 
     sp = sub.add_parser("workouts", help="write one FIT (or TCX) file per workout",
                         description=workouts_note)
-    common(sp, "", "output folder (default: huawei_fit, or huawei_tcx with --format tcx)")
-    format_opt(sp)
+    add_input_output_dates(sp, None, "output folder (default: huawei_fit, or huawei_tcx with --format tcx)")
+    add_format(sp)
     sp.set_defaults(func=cmd_workouts)
 
     sp = sub.add_parser("steps", help="write daily steps as Fitbit-format CSV", description=steps_note)
-    common(sp, "huawei_steps")
-    steps_opts(sp)
+    add_input_output_dates(sp, "huawei_steps")
+    add_steps_options(sp)
     sp.set_defaults(func=cmd_steps)
 
     sp = sub.add_parser("all", help="workouts and steps (into OUTPUT/workouts_fit or "
                                     "OUTPUT/workouts_tcx, and OUTPUT/steps_csv)",
                         description=workouts_note + " " + steps_note + " --from/--to apply to both.")
-    common(sp, "huawei_garmin_import")
-    format_opt(sp)
-    steps_opts(sp)
+    add_input_output_dates(sp, "huawei_garmin_import")
+    add_format(sp)
+    add_steps_options(sp)
     sp.set_defaults(func=cmd_all)
 
     args = p.parse_args(argv)
@@ -1316,7 +1278,7 @@ def main(argv=None):
         return 1
     try:
         args.func(args)
-    except OSError as e:  # reading errors are handled where they happen
+    except OSError as e:
         log("error: cannot write the output: %s" % e)
         return 1
     return 0

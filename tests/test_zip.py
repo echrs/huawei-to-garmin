@@ -21,7 +21,6 @@ from tests.helpers import (
 
 
 def run(*argv):
-    """Run the CLI quietly; return its exit code and stderr."""
     err = io.StringIO()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
         code = h2g.main(list(argv))
@@ -29,22 +28,19 @@ def run(*argv):
 
 
 class AesTest(unittest.TestCase):
-    # FIPS-197 appendix C: one block of plaintext under 128, 192 and 256-bit keys.
-    PLAIN = bytes.fromhex("00112233445566778899aabbccddeeff")
-    VECTORS = [
+    FIPS197_APPENDIX_C_PLAINTEXT = bytes.fromhex("00112233445566778899aabbccddeeff")
+    FIPS197_APPENDIX_C_CIPHERTEXTS = [
         (16, "69c4e0d86a7b0430d8cdb78070b4c55a"),
         (24, "dda97ca4864cdfe06eaf70a0ec0d7191"),
         (32, "8ea2b7ca516745bfeafc49904b496089"),
     ]
 
-    def test_fips197(self):
-        # aes_ctr_keystream encrypts the counter as a little-endian block, so
-        # pick the counter whose block is the plaintext.
-        counter = int.from_bytes(self.PLAIN, "little")
-        for keylen, expected in self.VECTORS:
+    def test_keystream_matches_the_fips197_vectors(self):
+        plaintext_as_counter = int.from_bytes(self.FIPS197_APPENDIX_C_PLAINTEXT, "little")
+        for keylen, expected in self.FIPS197_APPENDIX_C_CIPHERTEXTS:
             with self.subTest(bits=keylen * 8):
                 key = bytes(range(keylen))
-                self.assertEqual(h2g.aes_ctr_keystream(key, 1, counter).hex(), expected)
+                self.assertEqual(h2g.aes_ctr_keystream(key, 1, plaintext_as_counter).hex(), expected)
 
 
 class ZipTest(unittest.TestCase):
@@ -61,14 +57,12 @@ class ZipTest(unittest.TestCase):
         return run(*argv, "--password-file", pwfile)
 
     def output(self, src, fmt="fit", password=PASSWORD):
-        """{path: contents} of everything the all command writes for src."""
         out = tempfile.mkdtemp(dir=self.tmp)
         code, err = self.run_with_password("all", src, "-o", out, "--format", fmt, password=password)
         self.assertEqual(code, 0, err)
         return read_tree(out)
 
     def assert_error(self, message, password=PASSWORD):
-        """Check that the zip is refused with this message; return stderr."""
         code, err = self.run_with_password("summary", self.zip, password=password)
         self.assertEqual(code, 1)
         self.assertRegex(err, "^error: .*" + message)
@@ -94,10 +88,9 @@ class ZipTest(unittest.TestCase):
 
     def test_password_from_the_environment(self):
         write_aes_zip(self.zip, export_files())
-        # If the variable were ignored, fail instead of waiting for someone to type.
-        prompt = mock.patch("getpass.getpass", side_effect=EOFError)
-        prompt.start()
-        self.addCleanup(prompt.stop)
+        fail_if_prompted = mock.patch("getpass.getpass", side_effect=EOFError)
+        fail_if_prompted.start()
+        self.addCleanup(fail_if_prompted.stop)
         with mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD=PASSWORD):
             self.assertEqual(run("summary", self.zip)[0], 0)
         with mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD="other"):
@@ -110,30 +103,49 @@ class ZipTest(unittest.TestCase):
         err = self.assert_error("wrong password", password="not the password")
         self.assertNotIn("not the password", err)
 
-    def test_tampered_byte(self):
+    def test_tampered_zip_is_refused(self):
         write_aes_zip(self.zip, export_files(), tamper_at=40)
         self.assert_error("integrity check")
 
-    def test_wrong_crc(self):
+    def test_wrong_crc_is_refused(self):
         write_aes_zip(self.zip, export_files(), ae=1, bad_crc=True)
         self.assert_error("failed its CRC check")
 
     def test_unsupported_method_is_not_a_password_error(self):
         with zipfile.ZipFile(self.zip, "w") as zf:
             zf.writestr(WORKOUT_DIR + "/a.json", "[]")
-        with open(self.zip, "r+b") as fh:  # set the method to 97 (WavPack) in both headers
+        wavpack_method = (97).to_bytes(2, "little")
+        with open(self.zip, "r+b") as fh:
             data = bytearray(fh.read())
-            data[8:10] = (97).to_bytes(2, "little")
-            cd = data.index(b"PK\x01\x02")
-            data[cd + 10:cd + 12] = (97).to_bytes(2, "little")
+            data[8:10] = wavpack_method
+            central_header = data.index(b"PK\x01\x02")
+            data[central_header + 10:central_header + 12] = wavpack_method
             fh.seek(0)
             fh.write(data)
         self.assertNotIn("password", self.assert_error("unsupported compression method"))
 
-    def test_truncated_zip(self):
+    def test_truncated_zip_is_refused(self):
         write_aes_zip(self.zip, export_files())
         with open(self.zip, "r+b") as fh:
             fh.truncate(os.path.getsize(self.zip) // 2)
+        self.assert_error("damaged or incomplete zip")
+
+    def test_zip_with_a_damaged_version_field_is_refused(self):
+        write_aes_zip(self.zip, export_files())
+        with open(self.zip, "r+b") as fh:
+            central_header = fh.read().index(b"PK\x01\x02")
+            fh.seek(central_header + 6)
+            fh.write(b"\xff")
+        self.assert_error("damaged or incomplete zip")
+
+    def test_zip64_with_a_damaged_disk_count_is_refused(self):
+        with mock.patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1), zipfile.ZipFile(self.zip, "w") as zf:
+            for name, data in export_files():
+                zf.writestr(name, data)
+        with open(self.zip, "r+b") as fh:
+            zip64_locator = fh.read().index(b"PK\x06\x07")
+            fh.seek(zip64_locator + 16)
+            fh.write(b"\x02")
         self.assert_error("damaged or incomplete zip")
 
     def test_duplicate_member_is_reported(self):
