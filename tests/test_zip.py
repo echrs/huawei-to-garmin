@@ -6,9 +6,18 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
-from tests.helpers import (PASSWORD, export_files, h2g, read_tree, write_aes_zip,
-                           write_export_folder)
+from tests.helpers import (
+    PASSWORD,
+    STEPS_DIR,
+    WORKOUT_DIR,
+    export_files,
+    h2g,
+    read_tree,
+    write_aes_zip,
+    write_export_folder,
+)
 
 
 def run(*argv):
@@ -41,79 +50,95 @@ class AesTest(unittest.TestCase):
 class ZipTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        self.pwfile = os.path.join(self.tmp, "pw.txt")
-        with open(self.pwfile, "w", encoding="utf-8") as fh:
-            fh.write(PASSWORD + "\n")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.zip = os.path.join(self.tmp, "x.zip")
+        self.folder = write_export_folder(os.path.join(self.tmp, "export"))
 
-    def tearDown(self):
-        shutil.rmtree(self.tmp)
+    def run_with_password(self, *argv, password=PASSWORD):
+        pwfile = os.path.join(self.tmp, "pw.txt")
+        with open(pwfile, "w", encoding="utf-8") as fh:
+            fh.write(password + "\n")
+        return run(*argv, "--password-file", pwfile)
 
-    def open(self, path, password=PASSWORD):
-        return h2g.ZipExport(path, lambda: password.encode("utf-8"))
+    def output(self, src, fmt="fit", password=PASSWORD):
+        """{path: contents} of everything the all command writes for src."""
+        out = tempfile.mkdtemp(dir=self.tmp)
+        code, err = self.run_with_password("all", src, "-o", out, "--format", fmt, password=password)
+        self.assertEqual(code, 0, err)
+        return read_tree(out)
 
-    def test_ae1_and_ae2_decrypt(self):
-        for ae, strength, deflate in [(1, 1, True), (2, 3, True), (2, 2, False)]:
-            with self.subTest(ae=ae, strength=strength, deflate=deflate):
-                path = write_aes_zip(os.path.join(self.tmp, "x.zip"), export_files(),
-                                     ae=ae, strength=strength, deflate=deflate)
-                self.assertEqual(self.open(path).data, dict(export_files()))
+    def assert_error(self, message, password=PASSWORD):
+        """Check that the zip is refused with this message; return stderr."""
+        code, err = self.run_with_password("summary", self.zip, password=password)
+        self.assertEqual(code, 1)
+        self.assertRegex(err, "^error: .*" + message)
+        return err
+
+    def test_zip_and_folder_give_the_same_output(self):
+        for fmt in ("fit", "tcx"):
+            expected = self.output(self.folder, fmt)
+            self.assertEqual(len([name for name in expected if name.endswith(".csv")]), 2)
+            with self.subTest(fmt=fmt, src="export one level down"):
+                self.assertEqual(self.output(self.tmp, fmt), expected)
+            for ae, strength, deflate in [(1, 1, True), (2, 3, True), (2, 2, False)]:
+                with self.subTest(fmt=fmt, ae=ae, strength=strength, deflate=deflate):
+                    write_aes_zip(self.zip, export_files(), ae=ae, strength=strength, deflate=deflate)
+                    self.assertEqual(self.output(self.zip, fmt), expected)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/7z"), "needs /usr/bin/7z")
+    def test_7z_made_zip(self):
+        subprocess.run(["/usr/bin/7z", "a", "-tzip", "-mem=AES256", "-pseven zip", self.zip,
+                        WORKOUT_DIR, STEPS_DIR], cwd=self.folder, check=True,
+                       stdout=subprocess.DEVNULL)
+        self.assertEqual(self.output(self.zip, password="seven zip"), self.output(self.folder))
+
+    def test_password_from_the_environment(self):
+        write_aes_zip(self.zip, export_files())
+        # If the variable were ignored, fail instead of waiting for someone to type.
+        prompt = mock.patch("getpass.getpass", side_effect=EOFError)
+        prompt.start()
+        self.addCleanup(prompt.stop)
+        with mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD=PASSWORD):
+            self.assertEqual(run("summary", self.zip)[0], 0)
+        with mock.patch.dict(os.environ, HUAWEI_ZIP_PASSWORD="other"):
+            code, err = run("summary", self.zip)
+        self.assertEqual(code, 1)
+        self.assertIn("wrong password", err)
 
     def test_wrong_password(self):
-        path = write_aes_zip(os.path.join(self.tmp, "x.zip"), export_files())
-        with self.assertRaisesRegex(h2g.ExportError, "wrong password") as cm:
-            self.open(path, "not the password")
-        self.assertNotIn("not the password", str(cm.exception))
+        write_aes_zip(self.zip, export_files())
+        err = self.assert_error("wrong password", password="not the password")
+        self.assertNotIn("not the password", err)
 
     def test_tampered_byte(self):
-        path = write_aes_zip(os.path.join(self.tmp, "x.zip"), export_files(), tamper_at=40)
-        with self.assertRaisesRegex(h2g.ExportError, "integrity check"):
-            self.open(path)
+        write_aes_zip(self.zip, export_files(), tamper_at=40)
+        self.assert_error("integrity check")
+
+    def test_wrong_crc(self):
+        write_aes_zip(self.zip, export_files(), ae=1, bad_crc=True)
+        self.assert_error("failed its CRC check")
 
     def test_unsupported_method_is_not_a_password_error(self):
-        path = os.path.join(self.tmp, "x.zip")
-        with zipfile.ZipFile(path, "w") as zf:
-            zf.writestr(h2g.WORKOUT_DIR + "/a.json", "[]")
-        with open(path, "r+b") as fh:  # set the method to 97 (WavPack) in both headers
+        with zipfile.ZipFile(self.zip, "w") as zf:
+            zf.writestr(WORKOUT_DIR + "/a.json", "[]")
+        with open(self.zip, "r+b") as fh:  # set the method to 97 (WavPack) in both headers
             data = bytearray(fh.read())
             data[8:10] = (97).to_bytes(2, "little")
             cd = data.index(b"PK\x01\x02")
             data[cd + 10:cd + 12] = (97).to_bytes(2, "little")
             fh.seek(0)
             fh.write(data)
-        with self.assertRaisesRegex(h2g.ExportError, "unsupported compression method"):
-            self.open(path)
+        self.assertNotIn("password", self.assert_error("unsupported compression method"))
 
     def test_truncated_zip(self):
-        path = write_aes_zip(os.path.join(self.tmp, "x.zip"), export_files())
-        with open(path, "r+b") as fh:
-            fh.truncate(os.path.getsize(path) // 2)
-        code, err = run("summary", path, "--password-file", self.pwfile)
-        self.assertEqual(code, 1)
-        self.assertIn("damaged or incomplete zip", err)
+        write_aes_zip(self.zip, export_files())
+        with open(self.zip, "r+b") as fh:
+            fh.truncate(os.path.getsize(self.zip) // 2)
+        self.assert_error("damaged or incomplete zip")
 
-    def test_zip_and_folder_give_the_same_output(self):
-        folder = write_export_folder(os.path.join(self.tmp, "export"))
-        path = write_aes_zip(os.path.join(self.tmp, "export.zip"), export_files())
-        outputs = []
-        for fmt in ("fit", "tcx"):
-            for src in (folder, path, self.tmp):  # self.tmp: export one level down
-                out = os.path.join(self.tmp, "out%d" % len(outputs))
-                code, _ = run("all", src, "-o", out, "--format", fmt,
-                              "--password-file", self.pwfile)
-                self.assertEqual(code, 0)
-                outputs.append(read_tree(out))
-            self.assertTrue(outputs[-1])
-            self.assertEqual(outputs[-3], outputs[-2])
-            self.assertEqual(outputs[-3], outputs[-1])
-
-    @unittest.skipUnless(os.path.exists("/usr/bin/7z"), "needs /usr/bin/7z")
-    def test_7z_made_zip(self):
-        folder = write_export_folder(os.path.join(self.tmp, "export"))
-        path = os.path.join(self.tmp, "7z.zip")
-        subprocess.run(["/usr/bin/7z", "a", "-tzip", "-mem=AES256", "-pseven zip", path,
-                        h2g.WORKOUT_DIR, h2g.STEPS_DIR], cwd=folder, check=True,
-                       stdout=subprocess.DEVNULL)
-        self.assertEqual(self.open(path, "seven zip").data, dict(export_files()))
+    def test_duplicate_member_is_reported(self):
+        write_aes_zip(self.zip, export_files() + export_files()[:1])
+        self.assert_error("motion path detail data0.json more than once")
 
 
 if __name__ == "__main__":

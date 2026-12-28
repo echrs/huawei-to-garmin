@@ -86,6 +86,8 @@ import sys
 import zipfile
 import zlib
 
+# ---------------------------------------------------- constants and tables
+
 WORKOUT_DIR = "Motion path detail data & description"
 STEPS_DIR = "Sport per minute merged data & description"
 
@@ -278,32 +280,7 @@ def log(msg):
     print(msg, file=sys.stderr)
 
 
-def load_json_files(src, sub):
-    """Yield (file name, list of records) for every .json file in sub, where
-    src is an export folder or a ZipExport."""
-    if isinstance(src, ZipExport):
-        path, files = "%s: %s" % (src.path, sub), src.files.get(sub, [])
-    else:
-        path = os.path.join(src, sub)
-        files = sorted(glob.glob(os.path.join(glob.escape(src), sub, "*.json"))
-                       + glob.glob(os.path.join(glob.escape(src), "*", sub, "*.json")))
-    if not files:
-        log("warning: no .json files in %r" % path)
-    for f in files:
-        try:
-            if isinstance(src, ZipExport):
-                # Each member is parsed once, so its decrypted bytes can go.
-                data = json.loads(src.data.pop(f).decode("utf-8"))
-            else:
-                with open(f, encoding="utf-8") as fh:
-                    data = json.load(fh)
-        except (OSError, ValueError) as e:
-            log("skipping unreadable file %s: %s" % (f, e))
-            continue
-        yield f, (data if isinstance(data, list) else [data])
-
-
-# ------------------------------------------------------- reading the zip
+# --------------------------------------------------------- reading the zip
 #
 # Huawei's export is a password-protected zip using WinZip AES encryption
 # (compression method 99), which Python's zipfile cannot decrypt. The
@@ -313,6 +290,10 @@ def load_json_files(src, sub):
 # HMAC-SHA1 key derivation, AES in CTR mode with a little-endian counter
 # starting at 1, and HMAC-SHA1 over the encrypted data. Legacy ZipCrypto and
 # unencrypted zips are left to the standard zipfile module.
+#
+# AES is written out by hand because Python's standard library has no AES and
+# this tool has no dependencies. It only decrypts the user's own local file;
+# do not reuse it for anything else. It is slow, about 1 MB/s.
 
 PASSWORD_ENV = "HUAWEI_ZIP_PASSWORD"
 # Largest zip member read into memory. Huawei's export files are a few MB.
@@ -449,9 +430,9 @@ class ZipExport:
         try:
             zf = zipfile.ZipFile(path)
         except (zipfile.BadZipFile, EOFError, ValueError) as e:
-            raise ExportError("%s: %s (%s)" % (path, DAMAGED_ZIP, e))
+            raise ExportError("%s: %s (%s)" % (path, DAMAGED_ZIP, e)) from e
         except OSError as e:
-            raise ExportError("cannot read %s: %s" % (path, e))
+            raise ExportError("cannot read %s: %s" % (path, e)) from e
         with zf, open(path, "rb") as raw:
             for info in zf.infolist():
                 folder, _, base = info.filename.rpartition("/")
@@ -466,6 +447,9 @@ class ZipExport:
                 for info in infos:
                     if info.flag_bits & 1 and password is None:
                         password = get_password()
+                    if info.filename in self.data:
+                        raise ExportError("%s: the zip contains %s more than once"
+                                          % (path, info.filename))
                     self.data[info.filename] = self._read(zf, raw, info, password)
                 self.files[sub] = sorted(i.filename for i in infos)
 
@@ -491,16 +475,16 @@ class ZipExport:
         except ExportError:
             raise
         except NotImplementedError as e:  # a RuntimeError subclass, so caught first
-            raise ExportError("%s: unsupported compression method (%s)" % (name, e))
+            raise ExportError("%s: unsupported compression method (%s)" % (name, e)) from e
         except RuntimeError as e:  # zipfile: "Bad password for file"
             if encrypted:
-                raise ExportError("wrong password for the zip (%s)" % e)
-            raise ExportError("cannot read %s from the zip: %s" % (name, e))
+                raise ExportError("wrong password for the zip (%s)" % e) from e
+            raise ExportError("cannot read %s from the zip: %s" % (name, e)) from e
         except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as e:
             raise ExportError("cannot read %s from the zip: %s; %s%s"
-                              % (name, e, DAMAGED_ZIP, ", or wrong password" if encrypted else ""))
+                              % (name, e, DAMAGED_ZIP, ", or wrong password" if encrypted else "")) from e
         except Exception as e:  # e.g. lzma/bz2/zstd errors on corrupt data
-            raise ExportError("cannot read %s from the zip: %s" % (name, e))
+            raise ExportError("cannot read %s from the zip: %s" % (name, e)) from e
 
     @staticmethod
     def _read_aes(raw, info, password):
@@ -547,14 +531,14 @@ def password_getter(password_file):
                 with open(password_file, encoding="utf-8-sig") as fh:
                     pw = fh.readline().rstrip("\r\n")
             except (OSError, UnicodeDecodeError) as e:
-                raise ExportError("cannot read the password file: %s" % e)
+                raise ExportError("cannot read the password file: %s" % e) from e
         elif os.environ.get(PASSWORD_ENV):
             pw = os.environ[PASSWORD_ENV]
         else:
             try:
                 pw = getpass.getpass("Password for the Huawei export zip: ")
             except (EOFError, KeyboardInterrupt):
-                raise ExportError("no password given")
+                raise ExportError("no password given") from None
         if not pw:
             raise ExportError("no password given")
         return pw.encode("utf-8")
@@ -581,10 +565,67 @@ def open_export(path, password_file=None):
     return ZipExport(path, password_getter(password_file))
 
 
-# ---------------------------------------------------------------- workouts
+# -------------------------------------------------- parsing and validation
 
-def iso_utc(ms):
-    return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def load_json_files(src, sub):
+    """Yield (file name, list of records) for every .json file in sub, where
+    src is an export folder or a ZipExport."""
+    if isinstance(src, ZipExport):
+        path, files = "%s: %s" % (src.path, sub), src.files.get(sub, [])
+    else:
+        path = os.path.join(src, sub)
+        files = sorted(glob.glob(os.path.join(glob.escape(src), sub, "*.json"))
+                       + glob.glob(os.path.join(glob.escape(src), "*", sub, "*.json")))
+    if not files:
+        log("warning: no .json files in %r" % path)
+    for f in files:
+        try:
+            if isinstance(src, ZipExport):
+                # Reading is one-shot: each member's decrypted bytes are freed once
+                # parsed, so a ZipExport folder cannot be read a second time.
+                data = json.loads(src.data.pop(f).decode("utf-8"))
+            else:
+                with open(f, encoding="utf-8") as fh:
+                    data = json.load(fh)
+        except (OSError, ValueError, RecursionError) as e:
+            log("skipping unreadable file %s: %s" % (f, e))
+            continue
+        yield f, (data if isinstance(data, list) else [data])
+
+
+def as_int(v):
+    """int(v), or None if v is not a number (sport codes may arrive as strings)."""
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+# summaryData fields used as numbers; Huawei may store them as strings.
+SUMMARY_NUMBERS = ("avgHeartRate", "maxHeartRate", "minHeartRate", "totalDistance",
+                   "totalCalories", "totalTime", "totalSteps")
+# Larger than any real value in an export, epoch milliseconds included.
+MAX_NUMBER = 10 ** 15
+
+
+def as_number(v):
+    """v as an int or float; numeric strings are converted. Raises ValueError
+    or TypeError for anything else (including booleans, NaN, infinity and
+    numbers beyond MAX_NUMBER)."""
+    if isinstance(v, bool):
+        raise TypeError("expected a number, got %r" % v)
+    if isinstance(v, str):
+        try:
+            v = int(v)
+        except ValueError:
+            v = float(v)
+    if not isinstance(v, (int, float)):
+        raise TypeError("expected a number, got %s" % type(v).__name__)
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError("expected a finite number, got %r" % v)
+    if abs(v) > MAX_NUMBER:
+        raise ValueError("number too large")
+    return v
 
 
 TZ_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
@@ -607,11 +648,8 @@ def parse_tz(tz):
     return dt.timezone(dt.timedelta(seconds=off)) if off is not None else dt.timezone.utc
 
 
-def haversine(a, b):
-    r = 6371000
-    p1, p2 = math.radians(a[0]), math.radians(b[0])
-    dp, dl = p2 - p1, math.radians(b[1] - a[1])
-    return 2 * r * math.asin(math.sqrt(math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2))
+def local_start(rec):
+    return dt.datetime.fromtimestamp(rec["startTime"] / 1000, parse_tz(rec.get("timeZone", "+0000")))
 
 
 def parse_detail(detail):
@@ -624,12 +662,12 @@ def parse_detail(detail):
         tp = kv.get("tp")
         try:
             if tp == "h-r":
-                pts.setdefault(int(kv["k"]) // 1000 * 1000, {})["hr"] = int(float(kv["v"]))
+                pts.setdefault(int(kv["k"]) // 1000 * 1000, {})["hr"] = int(as_number(kv["v"]))
             elif tp == "alti":
-                pts.setdefault(int(kv["k"]) // 1000 * 1000, {})["alt"] = float(kv["v"])
+                pts.setdefault(int(kv["k"]) // 1000 * 1000, {})["alt"] = float(as_number(kv["v"]))
             elif tp == "lbs":
-                lat, lon = float(kv["lat"]), float(kv["lon"])
-                t = int(float(kv["t"])) * 1000  # epoch seconds -> ms
+                lat, lon = float(as_number(kv["lat"])), float(as_number(kv["lon"]))
+                t = int(as_number(kv["t"])) * 1000  # epoch seconds -> ms
                 if abs(lat) >= 89:
                     pauses.append(t)  # pause marker (lat=90, lon=-80)
                 elif abs(lon) < 179 and not (lat == 0 and lon == 0):
@@ -640,14 +678,6 @@ def parse_detail(detail):
 
 
 _warned_codes = set()
-
-
-def as_int(v):
-    """int(v), or None if v is not a number (sport codes may arrive as strings)."""
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        return None
 
 
 def sport_info(rec, summ):
@@ -670,13 +700,64 @@ def sport_info(rec, summ):
             (FIT_SPORT[fit_sport], FIT_SUB_SPORT[fit_sub]))
 
 
+def iter_workouts(src, counts=None):
+    """Yield (record, summary dict) for every workout; bad records are reported,
+    skipped and added to counts["skipped"] if a Counter is given.
+
+    startTime/endTime are stored back on the record as ints (ms), and the
+    numeric summary fields in SUMMARY_NUMBERS as numbers; summary fields that
+    are not numbers at all are dropped, as if missing."""
+    counts = collections.Counter() if counts is None else counts
+    for f, records in load_json_files(src, WORKOUT_DIR):
+        for i, rec in enumerate(records):
+            try:
+                summ = rec.get("summaryData") or "{}"
+                summ = json.loads(summ) if isinstance(summ, str) else summ
+                if not isinstance(summ, dict):
+                    raise TypeError("summaryData is %s, not an object" % type(summ).__name__)
+                start, end = int(as_number(rec["startTime"])), int(as_number(rec["endTime"]))
+                rec["startTime"], rec["endTime"] = start, end
+                local_start(rec)  # raises if startTime is not a possible date
+                # FIT stores times as 32-bit seconds from 1989 and durations as
+                # 32-bit ms (49 days); anything outside that is not a real workout.
+                if (start < FIT_EPOCH * 1000 or end // 1000 - FIT_EPOCH > 0xFFFFFFFE
+                        or end - start > 0xFFFFFFFE):
+                    raise ValueError("impossible startTime %d / endTime %d" % (start, end))
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError,
+                    RecursionError) as e:
+                log("skipping malformed record %d in %s: %s" % (i, os.path.basename(f), e))
+                counts["skipped"] += 1
+                continue
+            if end <= start:
+                log("skipping record %d in %s: endTime %d is not after startTime %d"
+                    % (i, os.path.basename(f), end, start))
+                counts["skipped"] += 1
+                continue
+            for k in SUMMARY_NUMBERS:
+                if k in summ:
+                    try:
+                        summ[k] = as_number(summ[k])
+                    except (TypeError, ValueError):
+                        del summ[k]
+            yield rec, summ
+
+
+# ---------------------------------------------------------- track building
+
+def haversine(a, b):
+    r = 6371000
+    p1, p2 = math.radians(a[0]), math.radians(b[0])
+    dp, dl = p2 - p1, math.radians(b[1] - a[1])
+    return 2 * r * math.asin(math.sqrt(math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2))
+
+
 def build_track(rec, summ):
     """Turn a workout's detail data into track points, shared by TCX and FIT.
 
     Returns (segments, total distance in m). segments is a list of
     (pause_ms, points): a new segment starts at a pause or a GPS gap, and
-    distance is not counted across the split. pause_ms is the time of the pause
-    marker that ended the previous segment (None for the first segment and
+    distance is not counted across the split. pause_ms is the time of the first
+    pause marker after the previous segment (None for the first segment and
     for plain GPS gaps). Each point is a dict with "t" (ms) and, where
     present, "lat", "lon", "alt", "hr" (only if > 0) and "dist": the GPS
     distance so far, scaled so the last point equals the watch's summary
@@ -684,7 +765,8 @@ def build_track(rec, summ):
     are kept; segments is empty when there are none."""
     start, end = rec["startTime"], rec["endTime"]
     pts, pauses = parse_detail(rec.get("detailData"))
-    pts = {k: v for k, v in pts.items() if start <= k <= end}
+    # Point times are whole seconds, so compare them with the second it started in.
+    pts = {k: v for k, v in pts.items() if start // 1000 * 1000 <= k <= end}
 
     segments = [(None, [])]
     dist, last, lastk = 0.0, None, None
@@ -695,7 +777,7 @@ def build_track(rec, summ):
             hit = [q for q in pauses if lastk is not None and lastk < q <= k]
             gap = lastk is not None and (k - lastk > GPS_GAP_MS or bool(hit))
             if gap and segments[-1][1]:
-                segments.append((max(hit) if hit else None, []))
+                segments.append((min(hit) if hit else None, []))
             if last and not gap:
                 dist += haversine(last, (p["lat"], p["lon"]))
             last, lastk = (p["lat"], p["lon"]), k
@@ -715,6 +797,12 @@ def build_track(rec, summ):
             if pt["dist"] is not None:
                 pt["dist"] *= scale
     return [s for s in segments if s[1]], total
+
+
+# -------------------------------------------------------------- TCX output
+
+def iso_utc(ms):
+    return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def build_tcx(rec, summ):
@@ -761,7 +849,7 @@ def build_tcx(rec, summ):
         "<Version><VersionMajor>1</VersionMajor><VersionMinor>0</VersionMinor></Version></Creator>"
         "</Activity></Activities></TrainingCenterDatabase>"
         % (sport, st, st, total_time / 1000, total, round(summ.get("totalCalories", 0) / 1000), hr,
-           body, name, summ.get("sportType"), rec.get("subType"), summ.get("totalSteps", 0))
+           body, name, as_int(summ.get("sportType")), as_int(rec.get("subType")), summ.get("totalSteps", 0))
     )
     return xml, label
 
@@ -971,70 +1059,47 @@ def build_fit(rec, summ):
     return w.to_bytes(), label
 
 
-# summaryData fields used as numbers; Huawei may store them as strings.
-SUMMARY_NUMBERS = ("avgHeartRate", "maxHeartRate", "minHeartRate", "totalDistance",
-                   "totalCalories", "totalTime", "totalSteps")
+# ------------------------------------------------------------------- steps
 
-
-def as_number(v):
-    """v as an int or float; numeric strings are converted. Raises ValueError
-    or TypeError for anything else (including booleans, NaN and infinity)."""
-    if isinstance(v, bool):
-        raise TypeError("expected a number, got %r" % v)
-    if isinstance(v, str):
-        try:
-            v = int(v)
-        except ValueError:
-            v = float(v)
-    if not isinstance(v, (int, float)):
-        raise TypeError("expected a number, got %s" % type(v).__name__)
-    if isinstance(v, float) and not math.isfinite(v):
-        raise ValueError("expected a finite number, got %r" % v)
-    return v
-
-
-def iter_workouts(src):
-    """Yield (record, summary dict) for every workout; bad records are reported and skipped.
-
-    startTime/endTime are stored back on the record as ints (ms), and the
-    numeric summary fields in SUMMARY_NUMBERS as numbers; summary fields that
-    are not numbers at all are dropped, as if missing."""
-    for f, records in load_json_files(src, WORKOUT_DIR):
-        for i, rec in enumerate(records):
+def daily_steps(src):
+    """{'YYYY-MM-DD': [steps, distance_m]} summed over all per-minute records."""
+    days = collections.defaultdict(lambda: [0, 0])
+    for f, entries in load_json_files(src, STEPS_DIR):
+        for e in entries:
             try:
-                summ = rec.get("summaryData") or "{}"
-                summ = json.loads(summ) if isinstance(summ, str) else summ
-                if not isinstance(summ, dict):
-                    raise TypeError("summaryData is %s, not an object" % type(summ).__name__)
-                start, end = int(as_number(rec["startTime"])), int(as_number(rec["endTime"]))
-            except (KeyError, TypeError, ValueError, AttributeError) as e:
-                log("skipping malformed record %d in %s: %s" % (i, os.path.basename(f), e))
-                continue
-            if end <= start:
-                log("skipping record %d in %s: endTime %d is not after startTime %d"
-                    % (i, os.path.basename(f), end, start))
-                continue
-            rec["startTime"], rec["endTime"] = start, end
-            for k in SUMMARY_NUMBERS:
-                if k in summ:
-                    try:
-                        summ[k] = as_number(summ[k])
-                    except (TypeError, ValueError):
-                        del summ[k]
-            yield rec, summ
+                rd = str(e["recordDay"])
+                key = "%s-%s-%s" % (rd[:4], rd[4:6], rd[6:8])
+                dt.date.fromisoformat(key)  # raises if recordDay is not a date
+                for r in e.get("sportDataUserData") or []:
+                    for b in r.get("sportBasicInfos") or []:
+                        try:
+                            steps = as_number(b.get("steps", 0) or 0)
+                            dist = as_number(b.get("distance", 0) or 0)
+                            x = days[key]
+                            x[0] += steps
+                            x[1] += dist
+                        except (TypeError, ValueError, AttributeError, OverflowError) as ex:
+                            log("skipping malformed steps entry in %s: %s"
+                                % (os.path.basename(f), ex))
+            except (KeyError, TypeError, ValueError, AttributeError) as ex:
+                log("skipping malformed steps entry in %s: %s" % (os.path.basename(f), ex))
+    return dict(sorted(days.items()))
 
 
-def local_start(rec):
-    return dt.datetime.fromtimestamp(rec["startTime"] / 1000, parse_tz(rec.get("timeZone", "+0000")))
+def fitbit_row(day, steps, dist_m, units):
+    d = dist_m / 1000 if units == "km" else dist_m / 1609.344
+    return '"%s","0","%s","%s","0","0","0","0","0","0"' % (day, format(int(steps), ","), format(d, ",.2f"))
 
+
+# ---------------------------------------------------------------- commands
 
 def cmd_workouts(args, outdir=None):
     fmt = args.format
     out = outdir or args.output or "huawei_%s" % fmt
     build = build_fit if fmt == "fit" else build_tcx
     os.makedirs(out, exist_ok=True)
-    written, skipped, used = 0, 0, set()
-    for rec, summ in iter_workouts(args.input):
+    written, counts, used = 0, collections.Counter(), set()
+    for rec, summ in iter_workouts(args.input, counts):
         loc = local_start(rec)
         day = loc.strftime("%Y-%m-%d")
         if (args.date_from and day < args.date_from) or (args.date_to and day > args.date_to):
@@ -1046,7 +1111,7 @@ def cmd_workouts(args, outdir=None):
         if data is None:
             log("skipping workout %s (%s): %s"
                 % (loc.strftime("%Y-%m-%d %H:%M"), sport_info(rec, summ)[0], label))
-            skipped += 1
+            counts["skipped"] += 1
             continue
         name = "%s_%s" % (loc.strftime("%Y-%m-%d_%H%M"), label)
         n = 2
@@ -1062,33 +1127,7 @@ def cmd_workouts(args, outdir=None):
             with open(os.path.join(out, fname + ".tcx"), "w", encoding="utf-8") as fh:
                 fh.write(data)
         written += 1
-    print("workouts: wrote %d %s files to %s, skipped %d" % (written, fmt.upper(), out, skipped))
-
-
-# ------------------------------------------------------------------- steps
-
-def daily_steps(src):
-    """{'YYYY-MM-DD': [steps, distance_m, calories_cal]} summed over all per-minute records."""
-    days = collections.defaultdict(lambda: [0, 0, 0])
-    for f, entries in load_json_files(src, STEPS_DIR):
-        for e in entries:
-            try:
-                rd = str(e["recordDay"])
-                key = "%s-%s-%s" % (rd[:4], rd[4:6], rd[6:8])
-                for r in e.get("sportDataUserData") or []:
-                    for b in r.get("sportBasicInfos") or []:
-                        x = days[key]
-                        x[0] += b.get("steps", 0) or 0
-                        x[1] += b.get("distance", 0) or 0
-                        x[2] += b.get("calorie", 0) or 0
-            except (KeyError, TypeError, AttributeError) as ex:
-                log("skipping malformed steps entry in %s: %s" % (os.path.basename(f), ex))
-    return dict(sorted(days.items()))
-
-
-def fitbit_row(day, steps, dist_m, units):
-    d = dist_m / 1000 if units == "km" else dist_m / 1609.344
-    return '"%s","0","%s","%s","0","0","0","0","0","0"' % (day, format(int(steps), ","), format(d, ",.2f"))
+    print("workouts: wrote %d %s files to %s, skipped %d" % (written, fmt.upper(), out, counts["skipped"]))
 
 
 def cmd_steps(args, outdir=None):
@@ -1113,7 +1152,10 @@ def cmd_steps(args, outdir=None):
     while i < len(sel):
         if args.chunk_days:
             first = dt.date.fromisoformat(sel[i][0])
-            limit = (first + dt.timedelta(days=args.chunk_days - 1)).isoformat()
+            try:
+                limit = (first + dt.timedelta(days=args.chunk_days - 1)).isoformat()
+            except OverflowError:  # past the year 9999
+                limit = dt.date.max.isoformat()
         else:
             limit = sel[i][0][:7] + "-99"  # last day of the month
         part = []
@@ -1135,8 +1177,6 @@ def cmd_steps(args, outdir=None):
           "Date Format=2026-12-31, Number Format=1,234.56"
           % ("Kilometers" if args.units == "km" else "Miles"))
 
-
-# --------------------------------------------------------------- summary
 
 def cmd_summary(args):
     types = collections.Counter()
@@ -1180,13 +1220,13 @@ def cmd_all(args):
     cmd_steps(args, os.path.join(args.output, "steps_csv"))
 
 
-# -------------------------------------------------------------------- CLI
+# --------------------------------------------------------------------- CLI
 
 def date_arg(s):
     try:
         return dt.date.fromisoformat(s).isoformat()
     except ValueError:
-        raise argparse.ArgumentTypeError("expected YYYY-MM-DD, got %r" % s)
+        raise argparse.ArgumentTypeError("expected YYYY-MM-DD, got %r" % s) from None
 
 
 def main(argv=None):
@@ -1274,7 +1314,11 @@ def main(argv=None):
     except ExportError as e:
         log("error: %s" % e)
         return 1
-    args.func(args)
+    try:
+        args.func(args)
+    except OSError as e:  # reading errors are handled where they happen
+        log("error: cannot write the output: %s" % e)
+        return 1
     return 0
 
 

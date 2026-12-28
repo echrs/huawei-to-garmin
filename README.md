@@ -4,6 +4,8 @@ huawei-to-garmin reads a Huawei Health data export and writes your workouts as F
 
 It is one Python file with no dependencies. It reads the password-protected zip Huawei sends you directly, so you don't need 7-Zip.
 
+Built with Claude Code. I set the requirements, made the design decisions and tested it on my own data.
+
 ## Requirements
 
 Python 3.7 or newer. Nothing else to install. I tested it with Python 3.14 on Linux.
